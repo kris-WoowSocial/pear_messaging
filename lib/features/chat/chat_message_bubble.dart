@@ -770,13 +770,9 @@ class _ChatMessageBubbleState extends State<ChatMessageBubble> {
 
     // Build rich text with clickable links
     final spans = <TextSpan>[];
-    final urlRegex = RegExp(
-      r'(?:(?:https?|ftp):\/\/)?(?:www\.)?[a-zA-Z0-9-]+\.[a-zA-Z]{2,}(?:[\/\w\.-]*)*\/?(?:\?[^\s]*)?(?:\#[^\s]*)?',
-      caseSensitive: false,
-    );
     int lastEnd = 0;
 
-    for (final match in urlRegex.allMatches(text)) {
+    for (final match in UrlPreviewService.urlMatches(text)) {
       // Add text before the link
       if (match.start > lastEnd) {
         spans.add(TextSpan(
@@ -2125,31 +2121,13 @@ class _ChatMessageBubbleState extends State<ChatMessageBubble> {
     );
   }
 
-  bool _hasLinks(String text) {
-    // Enhanced regex to catch more URL patterns including complex paths
-    final urlRegex = RegExp(
-      r'(?:(?:https?|ftp):\/\/)?(?:www\.)?[a-zA-Z0-9-]+\.[a-zA-Z]{2,}(?:[\/\w\.-]*)*\/?(?:\?[^\s]*)?(?:\#[^\s]*)?',
-      caseSensitive: false,
-    );
-    return urlRegex.hasMatch(text);
-  }
+  bool _hasLinks(String text) =>
+      UrlPreviewService.urlMatches(text).isNotEmpty;
 
   List<String> _extractLinks(String text) {
-    // Enhanced regex to catch more URL patterns including complex paths
-    final urlRegex = RegExp(
-      r'(?:(?:https?|ftp):\/\/)?(?:www\.)?[a-zA-Z0-9-]+\.[a-zA-Z]{2,}(?:[\/\w\.-]*)*\/?(?:\?[^\s]*)?(?:\#[^\s]*)?',
-      caseSensitive: false,
-    );
-
     final links = <String>[];
 
-    for (final match in urlRegex.allMatches(text)) {
-      var url = match.group(0)!;
-
-      // Add https:// if missing for proper URL launching
-      if (!url.startsWith('http') && !url.startsWith('ftp')) {
-        url = 'https://$url';
-      }
+    for (final url in UrlPreviewService.findUrls(text)) {
       links.add(url);
       debugPrint('🔗 Extracted URL: $url');
     }

@@ -5,6 +5,7 @@ import '../../core/constants/app_sizes.dart';
 import '../../core/services/api_service.dart';
 import '../../core/services/local_storage_service.dart';
 import '../../core/utils/string_utils.dart';
+import '../../core/widgets/disposes_controller.dart';
 import '../../storage/models/group_member_entity.dart';
 import '../chat/chat_controller.dart';
 import '../chat_list/chat_list_controller.dart';
@@ -60,10 +61,13 @@ class _GroupSettingsScreenState extends State<GroupSettingsScreen> {
     final newName = await Get.dialog<String>(
       AlertDialog(
         title: const Text('Rename Group'),
-        content: TextField(
+        content: DisposesController(
           controller: controller,
-          decoration: const InputDecoration(hintText: 'Group name'),
-          autofocus: true,
+          child: TextField(
+            controller: controller,
+            decoration: const InputDecoration(hintText: 'Group name'),
+            autofocus: true,
+          ),
         ),
         actions: [
           TextButton(
@@ -77,8 +81,6 @@ class _GroupSettingsScreenState extends State<GroupSettingsScreen> {
         ],
       ),
     );
-
-    controller.dispose();
 
     if (newName == null || newName.isEmpty || newName == currentName) return;
 

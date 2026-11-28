@@ -13,6 +13,7 @@ import '../../core/services/review_service.dart';
 import '../invite/invite_fallback_sheet.dart';
 import '../../core/services/username_sync_service.dart';
 import '../../core/utils/device_utils.dart';
+import '../../core/widgets/disposes_controller.dart';
 import '../../routes/app_routes.dart';
 import '../../storage/models/connection_request_entity.dart';
 import '../../storage/models/message_entity.dart';
@@ -55,7 +56,9 @@ class SplashController extends GetxController {
     bool isSaving = false;
 
     await Get.bottomSheet<void>(
-      PopScope(
+      DisposesController(
+        controller: nameController,
+        child: PopScope(
         canPop: false,
         child: StatefulBuilder(
           builder: (context, setState) {
@@ -205,13 +208,13 @@ class SplashController extends GetxController {
           },
         ),
       ),
+      ),
       isDismissible: false,
       enableDrag: false,
       isScrollControlled: true,
       backgroundColor: Colors.transparent,
     );
 
-    nameController.dispose();
     _isNameSetupOpen = false;
   }
 
@@ -745,3 +748,4 @@ class SplashController extends GetxController {
     }
   }
 }
+

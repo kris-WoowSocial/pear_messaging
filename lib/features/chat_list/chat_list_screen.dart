@@ -659,8 +659,11 @@ class _SelfDestructSheetState extends State<_SelfDestructSheet> {
 
   @override
   Widget build(BuildContext context) {
+    // Content-sized (not a fixed screen fraction) and padded by the system
+    // nav bar inset — a fixed 52% height + 32px bottom pushed the buttons
+    // under Android's 3-button navigation bar on compact screens.
+    final bottomInset = MediaQuery.viewPaddingOf(context).bottom;
     return Container(
-      height: MediaQuery.of(context).size.height * 0.52,
       decoration: const BoxDecoration(
         color: Color(0xFF1A1A1A),
         borderRadius: BorderRadius.only(
@@ -669,6 +672,7 @@ class _SelfDestructSheetState extends State<_SelfDestructSheet> {
         ),
       ),
       child: Column(
+        mainAxisSize: MainAxisSize.min,
         children: [
           // Drag handle
           Container(
@@ -721,10 +725,10 @@ class _SelfDestructSheetState extends State<_SelfDestructSheet> {
               ),
             ),
           ),
-          const Spacer(),
+          const SizedBox(height: 28),
           // Buttons
           Padding(
-            padding: const EdgeInsets.fromLTRB(20, 0, 20, 32),
+            padding: EdgeInsets.fromLTRB(20, 0, 20, 20 + bottomInset),
             child: Row(
               children: [
                 // Cancel button

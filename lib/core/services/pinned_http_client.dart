@@ -28,9 +28,22 @@ class PinnedHttpClient {
   static http.Client newClient() {
     final ctx = SecurityContext(withTrustedRoots: false);
     for (final der in _pinnedRoots) {
-      ctx.setTrustedCertificatesBytes(base64Decode(der));
+      ctx.setTrustedCertificatesBytes(_derToPem(der));
     }
     return IOClient(HttpClient(context: ctx));
+  }
+
+  // setTrustedCertificatesBytes only accepts PEM or PKCS12 — raw DER is
+  // misparsed as PKCS12 (BAD_PKCS12_DATA) — so re-armor each root as PEM.
+  static List<int> _derToPem(String b64Der) {
+    final body = base64Encode(base64Decode(b64Der));
+    final lines = [
+      for (var i = 0; i < body.length; i += 64)
+        body.substring(i, i + 64 > body.length ? body.length : i + 64),
+    ];
+    return utf8.encode(
+      '-----BEGIN CERTIFICATE-----\n${lines.join('\n')}\n-----END CERTIFICATE-----\n',
+    );
   }
 
   // ISRG Root X1 (RSA, expires 2035) — primary pin.
