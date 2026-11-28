@@ -4,6 +4,7 @@ import 'package:get/get.dart';
 import '../../core/services/api_service.dart';
 import '../../core/services/invite_link_parser.dart';
 import '../../core/services/invitation_storage_service.dart';
+import '../../core/widgets/disposes_controller.dart';
 import '../../features/chat_list/chat_list_controller.dart';
 import '../../routes/app_routes.dart';
 
@@ -31,7 +32,9 @@ class InviteFallbackSheet {
     var submitting = false;
 
     return Get.bottomSheet<void>(
-      StatefulBuilder(
+      DisposesController(
+        controller: linkController,
+        child: StatefulBuilder(
         builder: (context, setState) {
           Future<void> submit() async {
             final parsed = parseInviteLink(linkController.text);
@@ -183,11 +186,12 @@ class InviteFallbackSheet {
           );
         },
       ),
+      ),
       isScrollControlled: true,
       backgroundColor: Colors.white,
       shape: const RoundedRectangleBorder(
         borderRadius: BorderRadius.vertical(top: Radius.circular(28)),
       ),
-    ).whenComplete(linkController.dispose);
+    );
   }
 }

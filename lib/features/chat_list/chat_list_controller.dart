@@ -10,6 +10,7 @@ import 'package:uuid/uuid.dart';
 import '../../core/constants/app_colors.dart';
 import '../../core/constants/app_sizes.dart';
 import '../../core/services/deep_link_service.dart';
+import '../../core/services/group_crypto_service.dart';
 import '../../core/services/local_storage_service.dart';
 import '../../core/services/membership_service.dart';
 import '../../core/services/socket_service.dart';
@@ -135,6 +136,11 @@ class ChatListController extends GetxController {
   /// Chat-list preview text for a stored message — mirrors the display
   /// transforms applied when messages arrive.
   static String _previewTextForMessage(MessageEntity message) {
+    if (message.isDeletedForEveryone) {
+      return message.isMe
+          ? 'You deleted this message'
+          : 'This message was deleted';
+    }
     switch (message.type) {
       case MessageType.audio:
         return '🎤 Voice message';
@@ -396,6 +402,8 @@ class ChatListController extends GetxController {
     // Listen for incoming messages to create/update conversations
     _socketService.onMessageReceived = _handleIncomingMessage;
     _socketService.onMessageReaction = _handleIncomingReaction;
+    _socketService.onMessageDeleted = _handleIncomingDeleted;
+    _socketService.onMessageEdited = _handleIncomingEdited;
     _socketService.onDisappearTimerSet = _handleDisappearTimerSet;
     _socketService.onViewOnceOpened = _handleViewOnceOpened;
     _socketService.onPendingMessages = _handlePendingMessages;
@@ -449,6 +457,95 @@ class ChatListController extends GetxController {
     unawaited(_storageService.setMessageViewOnceOpened(messageId));
   }
 
+  /// Incoming `message_deleted` while no chat screen is open — tombstone the
+  /// stored message and refresh the chat's preview/unread badge. The
+  /// open-chat variant lives in ChatController (handler swap), so the two
+  /// never run together.
+  void _handleIncomingDeleted(Map<String, dynamic> data) {
+    final messageId = data['messageId'] as String?;
+    if (messageId == null) return;
+    final deletedAtMs = data['deletedAt'];
+    final deletedAt = deletedAtMs is int
+        ? DateTime.fromMillisecondsSinceEpoch(deletedAtMs, isUtc: true)
+        : DateTime.now().toUtc();
+    unawaited(() async {
+      final chatId =
+          (await _storageService.getStoredMessageJson(messageId))?['chatId']
+              as String?;
+      await _storageService.setMessageDeletedForEveryone(
+          messageId, deletedAt);
+      if (chatId != null) {
+        await _refreshChatPreview(chatId);
+      }
+    }());
+  }
+
+  /// Incoming `message_edited` while no chat screen is open — decrypt the
+  /// new text, mark the entity Edited, refresh the preview. Ignored when the
+  /// message was already tombstoned.
+  void _handleIncomingEdited(Map<String, dynamic> data) {
+    final messageId = data['messageId'] as String?;
+    final encryptedText = data['encryptedText'] as String?;
+    if (messageId == null || encryptedText == null) return;
+    final editedAtMs = data['editedAt'];
+    final editedAt = editedAtMs is int
+        ? DateTime.fromMillisecondsSinceEpoch(editedAtMs, isUtc: true)
+        : DateTime.now().toUtc();
+    unawaited(() async {
+      final json = await _storageService.getStoredMessageJson(messageId);
+      if (json == null) return;
+      if (json['isDeletedForEveryone'] == true) return;
+      // Same codec routing as sends: v2g:/v3g: group frames, v2s:/v3s:
+      // sealed pairwise envelopes, XOR legacy only.
+      String? newText;
+      try {
+        if (encryptedText.startsWith('v2g:') ||
+            encryptedText.startsWith('v3g:')) {
+          newText = await Get.find<GroupCryptoService>().decryptForGroup(
+            groupId: data['groupId'] as String? ??
+                json['chatId'] as String? ??
+                '',
+            senderDeviceId: data['senderDeviceId'] as String? ?? '',
+            payload: encryptedText,
+          );
+        } else {
+          final envelope = await SocketService.decryptIncomingEnvelope(
+            claimedSenderId: data['senderDeviceId'] as String?,
+            payload: encryptedText,
+          );
+          newText = envelope?.text;
+        }
+      } catch (_) {
+        newText = null;
+      }
+      if (newText == null || newText.isEmpty) return;
+      await _storageService.setMessageEdited(messageId, newText, editedAt);
+      final chatId = json['chatId'] as String?;
+      if (chatId != null) {
+        await _refreshChatPreview(chatId);
+      }
+    }());
+  }
+
+  /// Recompute one chat's lastMessage/lastMessageTime/unreadCount from the
+  /// real stored history after a delete/edit control event, then reload.
+  Future<void> _refreshChatPreview(String chatId) async {
+    final chat = _storageService.getChat(chatId);
+    if (chat == null) return;
+    final messages = await _storageService.getChatMessages(chatId);
+    if (messages.isEmpty) return;
+    final latest = messages.last;
+    final unread = messages
+        .where((m) => !m.isMe && m.status != MessageStatus.read)
+        .length;
+    await _storageService.saveChat(chat.copyWith(
+      lastMessage: _previewTextForMessage(latest),
+      lastMessageTime: latest.timestamp,
+      unreadCount: unread,
+    ));
+    loadChats();
+  }
+
   void _handleDisappearTimerSet(Map<String, dynamic> data) {
     final seconds = (data['disappearingAfterSeconds'] as num?)?.toInt();
     final senderId = data['senderDeviceId'] as String?;
@@ -499,39 +596,12 @@ class ChatListController extends GetxController {
     );
 
     // Match backend field names: messageId, senderDeviceId, encryptedPayload, timestamp
-    final senderId = data['senderDeviceId'] as String;
-
-    // First contact from this sender — pull their live profile so the new
-    // chat row and chat screen render their photo/name immediately.
-    if (Get.isRegistered<UserProfileCache>() &&
-        (Get.find<UserProfileCache>().avatarByDeviceId[senderId] ?? '')
-            .isEmpty) {
-      unawaited(Get.find<UserProfileCache>().fetchAndCacheProfile(senderId));
-    }
-
+    // Sealed (v2s) packets omit senderDeviceId — the real sender is inside
+    // the signed inner envelope, so decrypt before attributing the chat.
     final messageId = data['messageId'] as String? ?? _uuid.v4();
     final cipherText = data['encryptedPayload'] as String? ?? '';
     final timestamp =
         data['timestamp'] as int? ?? DateTime.now().millisecondsSinceEpoch;
-
-    // Parse reply metadata if present
-    ReplyToEntity? replyToEntity;
-    if (data['replyTo'] != null) {
-      try {
-        final replyTo = data['replyTo'] as Map<String, dynamic>;
-        replyToEntity = ReplyToEntity.fromJson(replyTo);
-        debugPrint(
-          '🔁 CHAT LIST LOG: Reply metadata parsed - content: ${replyToEntity.content}',
-        );
-      } catch (e) {
-        debugPrint('⚠️ CHAT LIST LOG: Failed to parse reply metadata: $e');
-      }
-    }
-
-    debugPrint('📋 CHAT LIST LOG: Parsed message data:');
-    debugPrint('  - senderId: $senderId');
-    debugPrint('  - messageId: $messageId');
-    debugPrint('  - timestamp: $timestamp');
 
     // Check if this message has already been processed (in-memory)
     if (_processedMessageIds.contains(messageId)) {
@@ -553,8 +623,58 @@ class ChatListController extends GetxController {
     // Mark message as processed
     _processedMessageIds.add(messageId);
 
+    // Decrypt the envelope — handles v2/v2s ratchet+seal and legacy XOR.
+    final envelope = await SocketService.decryptIncomingEnvelope(
+      claimedSenderId: data['senderDeviceId'] as String?,
+      payload: cipherText,
+    );
+    if (envelope == null) {
+      debugPrint('⚠️ Dropping undecryptable message $messageId');
+      return;
+    }
+    final senderId = envelope.senderId;
+    if (senderId.isEmpty) return;
+
+    // Group sender-key distribution rides the pairwise channel as a
+    // VGK1: control payload — store the key, never show a chat preview.
+    if (Get.isRegistered<GroupCryptoService>() &&
+        await Get.find<GroupCryptoService>()
+            .maybeHandleKeyDistribution(senderId, envelope.text)) {
+      debugPrint('🔑 CHAT LIST LOG: consumed VGK1 key payload from $senderId');
+      return;
+    }
+
+    // First contact from this sender — pull their live profile so the new
+    // chat row and chat screen render their photo/name immediately.
+    if (Get.isRegistered<UserProfileCache>() &&
+        (Get.find<UserProfileCache>().avatarByDeviceId[senderId] ?? '')
+            .isEmpty) {
+      unawaited(Get.find<UserProfileCache>().fetchAndCacheProfile(senderId));
+    }
+
+    // Parse reply metadata if present — sealed payloads carry it inside the
+    // ciphertext, legacy packets on the wire map.
+    ReplyToEntity? replyToEntity;
+    final replyToJson = envelope.replyTo ?? data['replyTo'];
+    if (replyToJson != null) {
+      try {
+        final replyTo = replyToJson as Map<String, dynamic>;
+        replyToEntity = ReplyToEntity.fromJson(replyTo);
+        debugPrint(
+          '🔁 CHAT LIST LOG: Reply metadata parsed - content: ${replyToEntity.content}',
+        );
+      } catch (e) {
+        debugPrint('⚠️ CHAT LIST LOG: Failed to parse reply metadata: $e');
+      }
+    }
+
+    debugPrint('📋 CHAT LIST LOG: Parsed message data:');
+    debugPrint('  - senderId: $senderId');
+    debugPrint('  - messageId: $messageId');
+    debugPrint('  - timestamp: $timestamp');
+
     // Decrypt message content
-    final decryptedContent = SocketService.decryptMessage(cipherText);
+    final decryptedContent = envelope.text;
     final messageTime = DateTime.fromMillisecondsSinceEpoch(timestamp);
 
     // Check if this is an image/audio/file message
@@ -591,7 +711,7 @@ class ChatListController extends GetxController {
       replyTo: replyToEntity,
       // View-once flag — the "[1] Photo" tile must render (and never
       // pre-fetch) even when this message is saved outside an open chat.
-      isViewOnce: data['isViewOnce'] == true,
+      isViewOnce: envelope.isViewOnce || data['isViewOnce'] == true,
     );
 
     // Save message to storage
@@ -608,7 +728,8 @@ class ChatListController extends GetxController {
         debugPrint('📝 Found existing chat in storage for sender: $senderId');
 
         final actualUnreadCount = await _calculateUnreadCount(senderId);
-        final isViewOnceMessage = data['isViewOnce'] == true;
+        final isViewOnceMessage =
+            envelope.isViewOnce || data['isViewOnce'] == true;
         final displayMessage = isAudioMessage
             ? '🎤 Voice message'
             : (isImageMessage
@@ -886,6 +1007,29 @@ class ChatListController extends GetxController {
       final messageId = message['messageId'];
       if (messageId == null) continue;
 
+      // Control events (delete-for-everyone / edit) reference an EXISTING
+      // messageId, so route them before the dedup check — otherwise they
+      // would be dropped as "already in Hive". They get no delivery ack.
+      final eventType = message['eventType'];
+      if (eventType == 'message_deleted') {
+        final handler = _socketService.onMessageDeleted;
+        if (handler != null) {
+          handler(message);
+        } else {
+          _handleIncomingDeleted(message);
+        }
+        continue;
+      }
+      if (eventType == 'message_edited') {
+        final handler = _socketService.onMessageEdited;
+        if (handler != null) {
+          handler(message);
+        } else {
+          _handleIncomingEdited(message);
+        }
+        continue;
+      }
+
       // Always collect for delivery acknowledgment — FCM may have saved the
       // message while offline but never sent message_ack, so the sender never
       // got a 'delivered' status. Sending the ack here fixes that.
@@ -957,7 +1101,17 @@ class ChatListController extends GetxController {
       }
     }
 
-    final decryptedContent = SocketService.decryptMessage(cipherText);
+    // v2g:/v3g: group sender-key frames → AES-256-GCM under the sender's
+    // group key; anything else is a legacy XOR payload handled inside
+    // decryptForGroup.
+    final decryptedContent = Get.isRegistered<GroupCryptoService>()
+        ? await Get.find<GroupCryptoService>().decryptForGroup(
+              groupId: groupId,
+              senderDeviceId: senderId,
+              payload: cipherText,
+            ) ??
+            '🔒 Encrypted message'
+        : SocketService.decryptMessage(cipherText);
     final messageTime = DateTime.fromMillisecondsSinceEpoch(timestamp);
     final isImageMessage = decryptedContent.startsWith('MEDIA:') ||
         decryptedContent.startsWith('IMAGE:');
@@ -1051,6 +1205,9 @@ class ChatListController extends GetxController {
     debugPrint('👥 CHAT LIST LOG: group_dissolved: $data');
     final groupId = data['groupId']?.toString();
     if (groupId == null) return;
+    if (Get.isRegistered<GroupCryptoService>()) {
+      unawaited(Get.find<GroupCryptoService>().clearGroup(groupId));
+    }
     await _storageService.deleteChat(groupId);
     loadChats();
   }

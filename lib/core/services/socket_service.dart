@@ -19,6 +19,9 @@ import 'connection_request_service.dart';
 import 'ice_servers_cache.dart';
 import 'identity_service.dart';
 import 'local_storage_service.dart';
+import 'message_crypto_service.dart';
+import 'group_crypto_service.dart';
+import '../crypto/media_crypto.dart';
 import 'unknown_sender_guard.dart';
 import 'user_profile_cache.dart';
 import '../../storage/models/message_entity.dart';
@@ -75,6 +78,8 @@ class SocketService extends GetxService {
   Function(Map<String, dynamic>)? onCalleeConnecting;
   Function(Map<String, dynamic>)? onCallStatusResponse;
   Function(Map<String, dynamic>)? onMessageReaction;
+  Function(Map<String, dynamic>)? onMessageDeleted;
+  Function(Map<String, dynamic>)? onMessageEdited;
   Function(Map<String, dynamic>)? onDisappearTimerSet;
   Function(Map<String, dynamic>)? onViewOnceOpened;
   Function(Map<String, dynamic>)? onProfileUpdated;
@@ -704,6 +709,22 @@ class SocketService extends GetxService {
       }
     });
 
+    // Chat: sender deleted a message for everyone — apply tombstone
+    _socket?.on('message_deleted', (data) {
+      debugPrint('🗑️ Message deleted: $data');
+      if (onMessageDeleted != null && data != null) {
+        onMessageDeleted!(Map<String, dynamic>.from(data));
+      }
+    });
+
+    // Chat: sender edited a message — apply new text + "Edited" label
+    _socket?.on('message_edited', (data) {
+      debugPrint('✏️ Message edited: $data');
+      if (onMessageEdited != null && data != null) {
+        onMessageEdited!(Map<String, dynamic>.from(data));
+      }
+    });
+
     // Chat: peer changed the disappearing-messages timer
     _socket?.on('disappear_timer_set', (data) {
       debugPrint('⏱️ Disappear timer set: $data');
@@ -1092,6 +1113,76 @@ class SocketService extends GetxService {
 
     final timestamp = DateTime.now().millisecondsSinceEpoch;
 
+    // Sealed-sender path (v2s/v3s): ratcheted X25519 (+ML-KEM-768 hybrid
+    // when the peer advertises pq_mlkem768) + AES-256-GCM envelope with all
+    // metadata inside the ciphertext. The relay sees only recipient +
+    // opaque blob — sender id travels inside the sealed payload.
+    if (Get.isRegistered<MessageCryptoService>() &&
+        Get.isRegistered<LocalStorageService>() &&
+        Get.find<MessageCryptoService>().canSealTo(recipientDeviceId)) {
+      final disablePreviews =
+          Get.find<LocalStorageService>().disableLinkPreviews;
+      final sealed = await Get.find<MessageCryptoService>().sealForPeer(
+        recipientDeviceId,
+        {
+          't': content,
+          'ts': timestamp,
+          if (replyTo != null) 'rt': replyTo,
+          if (fileName != null) 'fn': fileName,
+          if (fileSize != null) 'fs': fileSize,
+          if (isCompressed != null) 'c': isCompressed ? 1 : 0,
+          if (duration != null) 'd': duration,
+          if (waveformData != null) 'w': waveformData,
+          if (expiresAt != null) 'ex': expiresAt,
+          if (isViewOnce == true) 'vo': 1,
+          if (disablePreviews) 'np': 1,
+        },
+      );
+      if (sealed != null) {
+        // Media lifecycle hint: the opaque download token travels outside
+        // the ciphertext so the server can keep its download-count
+        // tracking; it reveals nothing about the content. Only the raw
+        // token — the per-file key/digest stay inside the sealed payload.
+        final mediaRef = MediaCrypto.extractRef(content);
+        // No senderDeviceId is claimed — the registered socket authenticates
+        // the sender to the server, and the real id travels inside the
+        // signed sealed envelope to the recipient.
+        _socket?.emit('send_message', {
+          'messageId': messageId,
+          'receiverDeviceId': recipientDeviceId,
+          'encryptedPayload': sealed,
+          'sealed': true,
+          'timestamp': timestamp,
+          // Generic notification label — never plaintext.
+          'body': 'New message',
+          if (mediaRef != null) ...{
+            'mediaKind': content.substring(0, content.indexOf(':'))
+                .toLowerCase(),
+            'mediaToken': mediaRef.token,
+          },
+        });
+        if (Get.isRegistered<LocalStorageService>()) {
+          Get.find<LocalStorageService>()
+              .markContactKnown(recipientDeviceId);
+        }
+        debugPrint('📤 Sealed message sent: $messageId to $recipientDeviceId');
+        return true;
+      }
+      // Sealing failed for a peer who HAS advertised E2EE — silently
+      // falling back to legacy XOR would be a downgrade attack surface
+      // (a relay stripping announcements could push us to plaintext).
+      // Fail the send and warn instead; the user can retry.
+      debugPrint('⚠️ Seal failed for E2EE-capable peer $recipientDeviceId');
+      Get.snackbar(
+        'Encryption unavailable',
+        'Could not establish a secure channel with this contact. '
+            'The message was not sent.',
+        snackPosition: SnackPosition.TOP,
+        duration: const Duration(seconds: 4),
+      );
+      return false;
+    }
+
     // ✅ Encrypt content using EncryptionService
     final encryptedContent = EncryptionService.encryptMessage(content);
 
@@ -1284,12 +1375,18 @@ class SocketService extends GetxService {
   }
 
   /// Send a message to a group.
-  /// [encryptedPayload] is the encrypted message content.
+  ///
+  /// [payload] is the PLAINTEXT message content — it is sealed here under
+  /// the caller's rotating group sender key (`v2g:`/`v3g:`), never XOR.
+  /// When membership changed since the last send, the fresh key is first
+  /// pushed to every member over their pairwise sealed channel (`VGK1:`)
+  /// so the group frame is decryptable on arrival.
   Future<bool> sendGroupMessage({
     required String groupId,
     required String messageId,
-    required String encryptedPayload,
+    required String payload,
     required String messageType,
+    required List<String> memberIds,
     Map<String, dynamic>? replyTo,
     String? fileName,
     int? fileSize,
@@ -1302,13 +1399,39 @@ class SocketService extends GetxService {
       return false;
     }
 
+    final plan = await Get.find<GroupCryptoService>().encryptForGroup(
+      groupId: groupId,
+      memberIds: memberIds,
+      plaintext: payload,
+    );
+    if (plan == null) {
+      debugPrint('❌ Group crypto unavailable for $groupId — not sent');
+      return false;
+    }
+
+    // Key distribution must reach members BEFORE the group frame —
+    // pairwise sends queue ahead of the group emit on the same socket.
+    if (plan.keyMessage != null) {
+      for (final memberId in plan.distributeTo) {
+        await _sendGroupKeyTo(memberId, plan.keyMessage!);
+      }
+    }
+
     final timestamp = DateTime.now().millisecondsSinceEpoch;
-    final payload = {
+    // Media lifecycle hint: raw S3 token only — the per-file key/digest
+    // stay inside the group ciphertext.
+    final mediaRef = MediaCrypto.extractRef(payload);
+    final wirePayload = {
       'groupId': groupId,
       'messageId': messageId,
-      'encryptedPayload': encryptedPayload,
+      'encryptedPayload': plan.ciphertext,
       'messageType': messageType,
       'timestamp': timestamp,
+      if (mediaRef != null) ...{
+        'mediaKind': payload.substring(0, payload.indexOf(':'))
+            .toLowerCase(),
+        'mediaToken': mediaRef.token,
+      },
       if (replyTo != null) 'replyTo': replyTo,
       if (fileName != null) 'fileName': fileName,
       if (fileSize != null) 'fileSize': fileSize,
@@ -1317,23 +1440,75 @@ class SocketService extends GetxService {
       if (waveformData != null) 'waveformData': waveformData,
     };
 
-    _socket?.emit('group_send_message', payload);
+    _socket?.emit('group_send_message', wirePayload);
     debugPrint('👥 Group message sent: $messageId to $groupId');
     return true;
   }
 
+  /// Push a `VGK1:` group-key control payload to one member over their
+  /// pairwise E2E channel. Sealed (`v3s:`/`v2s:`) when the peer advertises
+  /// e2e_msg; plain ratchet (`v3:`/`v2:`) when only identity is pinned.
+  /// Members with no pinned identity are skipped — a group key never
+  /// travels over the legacy XOR channel.
+  /// Distribute a VGK1 group-key control payload to each member over their
+  /// pairwise E2E channel. Used by control frames (edits, deletes) whose
+  /// group ciphertext needs a freshly rotated sender key delivered first.
+  Future<void> distributeGroupKeyMessages(
+      List<String> memberIds, String keyMessage) async {
+    for (final memberId in memberIds) {
+      await _sendGroupKeyTo(memberId, keyMessage);
+    }
+  }
+
+  Future<void> _sendGroupKeyTo(String memberId, String keyMessage) async {
+    try {
+      final mcs = Get.find<MessageCryptoService>();
+      final ts = DateTime.now().millisecondsSinceEpoch;
+      final inner = {'t': keyMessage, 'ts': ts};
+      String? wire;
+      var sealed = false;
+      if (mcs.canSealTo(memberId)) {
+        wire = await mcs.sealForPeer(memberId, inner);
+        sealed = wire != null;
+      } else {
+        wire = await mcs.encryptForPeer(memberId, inner);
+      }
+      if (wire == null) {
+        debugPrint(
+            '⚠️ No pairwise E2E channel to $memberId — group key not delivered');
+        return;
+      }
+      _socket?.emit('send_message', {
+        'messageId':
+            'gk_${ts.toRadixString(36)}_${DateTime.now().microsecond}',
+        if (!sealed) 'senderDeviceId': _deviceId,
+        'receiverDeviceId': memberId,
+        'encryptedPayload': wire,
+        if (sealed) 'sealed': true,
+        'timestamp': ts,
+        'body': 'New message',
+      });
+    } catch (e) {
+      debugPrint('⚠️ Group key distribution to $memberId failed: $e');
+    }
+  }
+
   /// Send media message to a group.
+  /// [mediaToken] is the encoded ref (`token|key|digest`); the key
+  /// material stays inside the group ciphertext.
   Future<bool> sendGroupMediaMessage({
     required String groupId,
     required String messageId,
     required String mediaToken,
+    required List<String> memberIds,
     Map<String, dynamic>? replyTo,
   }) async {
     return sendGroupMessage(
       groupId: groupId,
       messageId: messageId,
-      encryptedPayload: 'MEDIA:$mediaToken',
+      payload: 'MEDIA:$mediaToken',
       messageType: 'image',
+      memberIds: memberIds,
       replyTo: replyTo,
     );
   }
@@ -1345,14 +1520,16 @@ class SocketService extends GetxService {
     required String mediaToken,
     required String fileName,
     required int fileSize,
+    required List<String> memberIds,
     Map<String, dynamic>? replyTo,
     bool isCompressed = false,
   }) async {
     return sendGroupMessage(
       groupId: groupId,
       messageId: messageId,
-      encryptedPayload: 'FILE:$mediaToken',
+      payload: 'FILE:$mediaToken',
       messageType: 'file',
+      memberIds: memberIds,
       replyTo: replyTo,
       fileName: fileName,
       fileSize: fileSize,
@@ -1366,6 +1543,7 @@ class SocketService extends GetxService {
     required String messageId,
     required String mediaToken,
     required int duration,
+    required List<String> memberIds,
     String? waveformData,
   }) async {
     debugPrint(
@@ -1379,8 +1557,9 @@ class SocketService extends GetxService {
     return sendGroupMessage(
       groupId: groupId,
       messageId: messageId,
-      encryptedPayload: 'AUDIO:$mediaToken',
+      payload: 'AUDIO:$mediaToken',
       messageType: 'audio',
+      memberIds: memberIds,
       fileName: 'audio.m4a',
       fileSize: duration,
       duration: duration,
@@ -1631,10 +1810,41 @@ class SocketService extends GetxService {
     return EncryptionService.decryptMessage(content);
   }
 
-  /// Send a connection request to another device
+  /// Unified incoming envelope decrypt: `v2:`/`v2s:` via
+  /// [MessageCryptoService] (ratchet + sealed-sender verify), legacy XOR
+  /// read-only for history and un-upgraded peers. Returns null when the
+  /// envelope can't be opened — callers must skip the message.
+  static Future<DecryptedEnvelope?> decryptIncomingEnvelope({
+    String? claimedSenderId,
+    required String payload,
+  }) {
+    if (Get.isRegistered<MessageCryptoService>()) {
+      return Get.find<MessageCryptoService>().decryptIncoming(
+        claimedSenderId: claimedSenderId,
+        payload: payload,
+      );
+    }
+    if (payload.startsWith(kV2Prefix) || payload.startsWith(kV2sPrefix)) {
+      // No crypto engine in this context (e.g. FCM bg isolate) — caller
+      // falls back to its placeholder path.
+      return Future.value(null);
+    }
+    return Future.value(DecryptedEnvelope(
+      senderId: claimedSenderId ?? '',
+      payload: {'t': EncryptionService.decryptMessage(payload)},
+    ));
+  }
+
+  /// Send a connection request to another device.
+  ///
+  /// Carries NO message body: first-contact requests predate any sealed
+  /// session, so a greeting could only ride the legacy XOR codec — a
+  /// plaintext-equivalent channel we've eliminated on the send side. Chat
+  /// messages unlock once the peer accepts and v3s:/v2s: keys are
+  /// exchanged. The receiver still decodes `encryptedPayload` read-only for
+  /// requests from older store clients.
   Future<bool> sendConnectionRequest(
     String targetDeviceId, {
-    String? messageContent,
     String? senderName,
     String? senderAvatarUrl,
   }) async {
@@ -1645,12 +1855,6 @@ class SocketService extends GetxService {
 
     final requestId = 'req_${DateTime.now().millisecondsSinceEpoch}';
     final timestamp = DateTime.now().millisecondsSinceEpoch;
-
-    // Encrypt message content if provided
-    String? encryptedContent;
-    if (messageContent != null && messageContent.isNotEmpty) {
-      encryptedContent = EncryptionService.encryptMessage(messageContent);
-    }
 
     final requestData = {
       'requestId': requestId,
@@ -1666,20 +1870,10 @@ class SocketService extends GetxService {
         'avatarUrl': senderAvatarUrl.trim(),
     };
 
-    // Add encrypted message content if provided
-    if (encryptedContent != null) {
-      requestData['encryptedPayload'] = encryptedContent;
-      requestData['body'] = messageContent;
-    }
-
-    debugPrint('🤝 DEBUG: Emitting send_connection_request event');
-    debugPrint('🤝 DEBUG: Request data: $requestData');
-
     _socket?.emit('send_connection_request', requestData);
 
-    debugPrint('🤝 DEBUG: Connection request emitted successfully');
     debugPrint(
-      '🤝 Connection request sent: $requestId to $targetDeviceId with message: ${messageContent ?? "none"}',
+      '🤝 Connection request sent: $requestId to $targetDeviceId',
     );
     return true;
   }
@@ -1970,6 +2164,58 @@ class SocketService extends GetxService {
     });
   }
 
+  /// Delete a message for everyone — server tombstones it on the peer's
+  /// device (and queues the event if they are offline).
+  void sendDeleteMessage({
+    required String messageId,
+    required String chatId,
+    required String recipientId,
+    required String senderId,
+    String? groupId,
+    int? deletedAt,
+  }) {
+    if (!isConnected.value) {
+      debugPrint('❌ Cannot send delete_message: not connected');
+      return;
+    }
+    _socket?.emit('delete_message', {
+      'messageId': messageId,
+      'chatId': chatId,
+      if (groupId != null) 'groupId': groupId,
+      'recipientId': recipientId,
+      'senderId': senderId,
+      'deletedAt': deletedAt ?? DateTime.now().millisecondsSinceEpoch,
+    });
+  }
+
+  /// Edit a sent message — server validates the 15-minute window, relays the
+  /// updated text to the peer (or queues it while they are offline).
+  void sendEditMessage({
+    required String messageId,
+    required String chatId,
+    required String recipientId,
+    required String senderId,
+    required String encryptedText,
+    required int editedAt,
+    String? groupId,
+    String? text,
+  }) {
+    if (!isConnected.value) {
+      debugPrint('❌ Cannot send edit_message: not connected');
+      return;
+    }
+    _socket?.emit('edit_message', {
+      'messageId': messageId,
+      'chatId': chatId,
+      if (groupId != null) 'groupId': groupId,
+      'recipientId': recipientId,
+      'senderId': senderId,
+      'encryptedText': encryptedText,
+      if (text != null) 'text': text,
+      'editedAt': editedAt,
+    });
+  }
+
   /// Notify the peer that this chat's disappearing-messages timer changed.
   /// `seconds` of 0 disables the timer. Real-time relay — dropped if offline.
   void sendDisappearingTimer({
@@ -2137,6 +2383,8 @@ class SocketService extends GetxService {
     List<String>? capabilities,
     int? capabilitySeq,
     String? capabilitySig,
+    String? pqPublicKey,
+    String? pqKeySignature,
   }) async {
     if (_socket == null || !_socket!.connected) return false;
     final completer = Completer<bool>();
@@ -2158,6 +2406,10 @@ class SocketService extends GetxService {
             capabilitySeq != null &&
             capabilitySig != null)
           'capabilitySig': capabilitySig,
+        if (pqPublicKey != null && pqKeySignature != null)
+          'pqPublicKey': pqPublicKey,
+        if (pqPublicKey != null && pqKeySignature != null)
+          'pqKeySignature': pqKeySignature,
       },
       ack: (data) {
         completer.complete(data is Map && data['delivered'] == true);

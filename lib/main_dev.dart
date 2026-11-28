@@ -1,6 +1,7 @@
 import 'dart:io';
 
 import 'package:audio_session/audio_session.dart';
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:firebase_core/firebase_core.dart';
 import 'package:firebase_messaging/firebase_messaging.dart';
@@ -18,6 +19,8 @@ import 'package:pear_messaging/storage/models/message_entity.dart';
 import 'core/services/fcm_service.dart';
 import 'core/services/url_preview_service.dart';
 import 'core/services/local_storage_service.dart';
+import 'core/services/message_crypto_service.dart';
+import 'core/services/group_crypto_service.dart';
 import 'core/services/socket_service.dart';
 import 'core/services/local_auth_service.dart';
 import 'core/services/block_service.dart';
@@ -50,6 +53,13 @@ import 'core/services/callkit_service.dart';
 import 'features/call/call_controller.dart';
 
 void main() async {
+  // Release builds must never emit logcat/console output — decrypted
+  // messages, keys, tokens and device ids are logged all over the app via
+  // debugPrint. Neutering the global function disables every call site.
+  if (kReleaseMode) {
+    debugPrint = (String? message, {int? wrapWidth}) {};
+  }
+
   debugPrint('🚀 main() called - app starting fresh');
 
   // Initialize flavor config for dev
@@ -118,6 +128,11 @@ Future<void> initializeCriticalServices() async {
   // Feature flags must be registered before the socket connects so the first
   // capability announcement can wait for the first Remote Config fetch.
   Get.put(FeatureFlagService(), permanent: true);
+
+  // Ratcheted/sealed message crypto — depends on IdentityService +
+  // LocalStorageService, used by SocketService send/intake paths.
+  Get.put(MessageCryptoService());
+  Get.put(GroupCryptoService());
 
   final earlySocketService = Get.put(SocketService());
   earlySocketService.init(deviceId);

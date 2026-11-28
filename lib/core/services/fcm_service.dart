@@ -3,7 +3,7 @@ import 'dart:io';
 import 'dart:math' as math;
 
 import 'package:firebase_messaging/firebase_messaging.dart';
-import 'package:flutter/material.dart';
+import 'package:flutter/foundation.dart';
 import 'package:flutter_local_notifications/flutter_local_notifications.dart';
 import 'package:get/get.dart';
 import 'package:hive_flutter/hive_flutter.dart';
@@ -182,6 +182,11 @@ Future<void> checkPendingNotificationNavigation() async {
 /// the message is persisted to local storage before the user even opens the app.
 @pragma('vm:entry-point')
 Future<void> firebaseMessagingBackgroundHandler(RemoteMessage message) async {
+  // This runs in its own isolate — the main-isolate debugPrint neuter
+  // doesn't reach here, so suppress release logging locally.
+  if (kReleaseMode) {
+    debugPrint = (String? message, {int? wrapWidth}) {};
+  }
   debugPrint('📱 Background FCM message received: ${message.data}');
   debugPrint('📱 Message notification: ${message.notification}');
   debugPrint('📱 Platform: ${Platform.isIOS ? "iOS" : "Android"}');
@@ -545,7 +550,11 @@ Future<void> firebaseMessagingBackgroundHandler(RemoteMessage message) async {
           debugPrint(
             '📱 Background: Attempting to decrypt encrypted content...',
           );
-          contentToStore = SocketService.decryptMessage(encryptedContent);
+          final env = await SocketService.decryptIncomingEnvelope(
+            claimedSenderId: senderId,
+            payload: encryptedContent,
+          );
+          contentToStore = env?.text ?? 'New message';
           debugPrint(
             '📱 Background: Decryption successful, content length: ${contentToStore.length}',
           );
@@ -1217,7 +1226,11 @@ class FCMService extends GetxService {
             debugPrint(
               '📱 Foreground: Attempting to decrypt encrypted content...',
             );
-            contentToStore = SocketService.decryptMessage(encryptedContent);
+            final env = await SocketService.decryptIncomingEnvelope(
+              claimedSenderId: senderId,
+              payload: encryptedContent,
+            );
+            contentToStore = env?.text ?? 'New message';
             debugPrint(
               '📱 Foreground: Decryption successful, content length: ${contentToStore.length}',
             );
@@ -1235,9 +1248,13 @@ class FCMService extends GetxService {
               msgType = MessageType.image;
               debugPrint('📱 Foreground: Detected as media message');
             } else {
-              // For text messages, we can use notification body if it's more readable
+              // For text messages, we can use notification body if it's more readable.
+              // Never for v2 envelopes — their notification body is a generic
+              // label that must not overwrite the decrypted content.
               final notificationBody = message.notification?.body;
-              if (notificationBody != null && notificationBody.isNotEmpty) {
+              if (!encryptedContent.startsWith('v2') &&
+                  notificationBody != null &&
+                  notificationBody.isNotEmpty) {
                 debugPrint(
                   '📱 Foreground: Using notification body as content for text message',
                 );

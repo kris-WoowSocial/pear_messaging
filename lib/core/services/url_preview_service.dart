@@ -268,25 +268,48 @@ class UrlPreviewService extends GetxService {
   }
 
   /// Extract URLs from text
-  List<String> extractUrls(String text) {
-    final urlRegex = RegExp(
-      r'(?:(?:https?|ftp):\/\/)?(?:www\.)?[a-zA-Z0-9-]+\.[a-zA-Z]{2,}(?:[\/\w\.-]*)*\/?(?:\?[^\s]*)?(?:\#[^\s]*)?',
-      caseSensitive: false,
-    );
+  List<String> extractUrls(String text) => findUrls(text);
 
-    final matches = urlRegex.allMatches(text);
-    final urls = <String>[];
+  static final RegExp _urlPattern = RegExp(
+    r'(?:(?:https?|ftp):\/\/)?(?:www\.)?[a-zA-Z0-9-]+\.[a-zA-Z]{2,}(?:[\/\w\.-]*)*\/?(?:\?[^\s]*)?(?:\#[^\s]*)?',
+    caseSensitive: false,
+  );
 
-    for (final match in matches) {
-      var url = match.group(0)!;
-      if (!url.startsWith('http')) {
-        url = 'https://$url';
-      }
-      urls.add(url);
+  static final RegExp _emailToken = RegExp(
+    r'^(?:mailto:)?[\w.+-]+@[\w-]+(?:\.[\w-]+)+$',
+    caseSensitive: false,
+  );
+
+  /// URL matches in [text], excluding the domain/local parts of email
+  /// addresses — `kris@speedr.co` must not render as a website link or
+  /// fetch a preview of speedr.co.
+  static Iterable<RegExpMatch> urlMatches(String text) =>
+      _urlPattern.allMatches(text).where((m) => !_isInsideEmail(text, m));
+
+  /// Matched URLs normalized with a scheme for launching/previewing.
+  static List<String> findUrls(String text) => [
+        for (final m in urlMatches(text))
+          m.group(0)!.startsWith(RegExp(r'(?:https?|ftp):', caseSensitive: false))
+              ? m.group(0)!
+              : 'https://${m.group(0)!}',
+      ];
+
+  static bool _isInsideEmail(String text, RegExpMatch m) {
+    var start = m.start;
+    while (start > 0 && !_isSpace(text.codeUnitAt(start - 1))) {
+      start--;
     }
-
-    return urls;
+    var end = m.end;
+    while (end < text.length && !_isSpace(text.codeUnitAt(end))) {
+      end++;
+    }
+    final token = text
+        .substring(start, end)
+        .replaceAll(RegExp(r'^[(<\[{"]+|[)>\]}".,;:!?]+$'), '');
+    return _emailToken.hasMatch(token);
   }
+
+  static bool _isSpace(int c) => c == 0x20 || (c >= 0x09 && c <= 0x0d);
 
   @override
   void onClose() {

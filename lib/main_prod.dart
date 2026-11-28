@@ -1,5 +1,6 @@
 import 'dart:io';
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:firebase_core/firebase_core.dart';
 import 'package:firebase_messaging/firebase_messaging.dart';
@@ -45,6 +46,8 @@ import 'core/services/webrtc_call_service.dart';
 import 'core/services/call_foreground_service.dart';
 import 'core/services/callkit_service.dart';
 import 'core/services/identity_service.dart';
+import 'core/services/message_crypto_service.dart';
+import 'core/services/group_crypto_service.dart';
 import 'core/services/identity_announcement_service.dart';
 import 'core/services/identity_verification_service.dart';
 import 'core/services/feature_flag_service.dart';
@@ -54,6 +57,13 @@ import 'core/utils/device_utils.dart';
 import 'features/call/call_controller.dart';
 
 void main() async {
+  // Release builds must never emit logcat/console output — decrypted
+  // messages, keys, tokens and device ids are logged all over the app via
+  // debugPrint. Neutering the global function disables every call site.
+  if (kReleaseMode) {
+    debugPrint = (String? message, {int? wrapWidth}) {};
+  }
+
   debugPrint('🚀 main() called - app starting fresh');
 
   // Initialize flavor config for prod
@@ -150,6 +160,11 @@ Future<void> initializeCriticalServices() async {
   // still runs in non-critical startup, but the reactive OFF state lets
   // screens subscribe and update as soon as remote values arrive.
   Get.put(FeatureFlagService(), permanent: true);
+
+  // Ratcheted/sealed message crypto — depends on IdentityService +
+  // LocalStorageService, used by SocketService send/intake paths.
+  Get.put(MessageCryptoService());
+  Get.put(GroupCryptoService());
 
   final earlySocketService = Get.put(SocketService());
   earlySocketService.init(deviceId);

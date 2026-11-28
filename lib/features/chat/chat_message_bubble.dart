@@ -13,7 +13,7 @@ import 'package:open_filex/open_filex.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import '../../core/constants/app_colors.dart';
 import '../../core/constants/app_sizes.dart';
-import '../../core/services/encryption_service.dart';
+import '../../core/crypto/media_crypto.dart';
 import '../../core/services/image_cache_service.dart';
 import '../../core/services/image_download_service.dart';
 import '../../core/services/media_upload_service.dart';
@@ -287,10 +287,11 @@ class _ChatMessageBubbleState extends State<ChatMessageBubble> {
         // Check if it's a horizontal swipe
         if (details.velocity.pixelsPerSecond.dx.abs() > 300) {
           // Swipe right for received messages, swipe left for sent messages
-          if ((widget.message.isMe &&
-                  details.velocity.pixelsPerSecond.dx < -300) ||
-              (!widget.message.isMe &&
-                  details.velocity.pixelsPerSecond.dx > 300)) {
+          if (!widget.message.isDeletedForEveryone &&
+              ((widget.message.isMe &&
+                      details.velocity.pixelsPerSecond.dx < -300) ||
+                  (!widget.message.isMe &&
+                      details.velocity.pixelsPerSecond.dx > 300))) {
             try {
               final chatController = Get.find<ChatController>();
               chatController.startReply(widget.message);
@@ -461,6 +462,9 @@ class _ChatMessageBubbleState extends State<ChatMessageBubble> {
                     ),
                     const SizedBox(width: 3),
                   ],
+                  if (widget.message.isEdited &&
+                      !widget.message.isDeletedForEveryone)
+                    _buildEditedLabel(),
                   Text(
                     TimeUtils.formatMessageTime(widget.message.timestamp),
                     style: TextStyle(
@@ -475,7 +479,8 @@ class _ChatMessageBubbleState extends State<ChatMessageBubble> {
                     _buildStatusIcon(widget.message.status),
                   ],
                   // Reply icon (not on call cards — there's nothing to quote)
-                  if (!widget.message.isCall)
+                  if (!widget.message.isCall &&
+                      !widget.message.isDeletedForEveryone)
                     GestureDetector(
                       onTap: () {
                         try {
@@ -554,6 +559,9 @@ class _ChatMessageBubbleState extends State<ChatMessageBubble> {
                       ),
                       const SizedBox(width: 3),
                     ],
+                    if (widget.message.isEdited &&
+                        !widget.message.isDeletedForEveryone)
+                      _buildEditedLabel(),
                     Text(
                       TimeUtils.formatMessageTime(widget.message.timestamp),
                       style: TextStyle(
@@ -568,7 +576,8 @@ class _ChatMessageBubbleState extends State<ChatMessageBubble> {
                       _buildStatusIcon(widget.message.status),
                     ],
                     // Reply icon (not on call cards — there's nothing to quote)
-                    if (!widget.message.isCall)
+                    if (!widget.message.isCall &&
+                        !widget.message.isDeletedForEveryone)
                       GestureDetector(
                         onTap: () {
                           try {
@@ -598,7 +607,54 @@ class _ChatMessageBubbleState extends State<ChatMessageBubble> {
     );
   }
 
+  /// WhatsApp-style tombstone — muted italic text with a ban icon that
+  /// replaces every content path (text/media/reply/reactions are already
+  /// stripped from the entity).
+  Widget _buildTombstone() {
+    final muted = Colors.grey.shade600;
+    return Row(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        Icon(Icons.block, size: 15, color: muted),
+        const SizedBox(width: 5),
+        Flexible(
+          child: Text(
+            widget.message.isMe
+                ? 'You deleted this message'
+                : 'This message was deleted',
+            style: TextStyle(
+              color: muted,
+              fontSize: AppSizes.fontM,
+              fontStyle: FontStyle.italic,
+            ),
+          ),
+        ),
+      ],
+    );
+  }
+
+  /// Muted "Edited" label that sits left of the timestamp (WhatsApp style).
+  Widget _buildEditedLabel() {
+    return Padding(
+      padding: const EdgeInsets.only(right: 3),
+      child: Text(
+        'Edited',
+        style: TextStyle(
+          color: widget.message.isMe
+              ? Colors.black.withValues(alpha: 0.4)
+              : Colors.black.withValues(alpha: 0.45),
+          fontSize: AppSizes.fontXS,
+        ),
+      ),
+    );
+  }
+
   Widget _buildMessageContent() {
+    // Delete-for-everyone tombstone — no media, reply, link or reactions UI.
+    if (widget.message.isDeletedForEveryone) {
+      return _buildTombstone();
+    }
+
     // Check if this is a call log card
     if (widget.message.isCall) {
       return _buildCallCard();
@@ -714,13 +770,9 @@ class _ChatMessageBubbleState extends State<ChatMessageBubble> {
 
     // Build rich text with clickable links
     final spans = <TextSpan>[];
-    final urlRegex = RegExp(
-      r'(?:(?:https?|ftp):\/\/)?(?:www\.)?[a-zA-Z0-9-]+\.[a-zA-Z]{2,}(?:[\/\w\.-]*)*\/?(?:\?[^\s]*)?(?:\#[^\s]*)?',
-      caseSensitive: false,
-    );
     int lastEnd = 0;
 
-    for (final match in urlRegex.allMatches(text)) {
+    for (final match in UrlPreviewService.urlMatches(text)) {
       // Add text before the link
       if (match.start > lastEnd) {
         spans.add(TextSpan(
@@ -979,12 +1031,20 @@ class _ChatMessageBubbleState extends State<ChatMessageBubble> {
           return;
         }
 
-        final token = content.substring(5);
+        final ref = MediaCrypto.extractRef(content);
+        if (ref == null) {
+          Get.snackbar(
+            'Unavailable',
+            'This file is no longer available.',
+            snackPosition: SnackPosition.TOP,
+          );
+          return;
+        }
         _isDownloadingFile.value = true;
         _fileDownloadProgress.value = 0.0;
 
         final encryptedBlob = await MediaUploadService.downloadImage(
-          token,
+          ref.token,
           onProgress: (progress) {
             _fileDownloadProgress.value = progress;
           },
@@ -1000,8 +1060,17 @@ class _ChatMessageBubbleState extends State<ChatMessageBubble> {
           return;
         }
 
-        final base64Data = EncryptionService.decryptMessage(encryptedBlob);
-        var decodedBytes = await compute(_decodeBase64File, base64Data);
+        final decrypted = await MediaCrypto.decryptForRef(encryptedBlob, ref);
+        if (decrypted == null) {
+          _isDownloadingFile.value = false;
+          Get.snackbar(
+            'Unavailable',
+            'Could not decrypt this file.',
+            snackPosition: SnackPosition.TOP,
+          );
+          return;
+        }
+        var decodedBytes = decrypted;
 
         if (widget.message.isCompressed == true) {
           decodedBytes = await compute(_gunzipBytes, decodedBytes);
@@ -1651,11 +1720,15 @@ class _ChatMessageBubbleState extends State<ChatMessageBubble> {
 
       // --- New MEDIA: token path ---
       if (widget.message.content.startsWith('MEDIA:')) {
-        final token = widget.message.content.substring(6);
-        debugPrint('📥 Downloading media token: $token');
+        final ref = MediaCrypto.extractRef(widget.message.content);
+        if (ref == null) {
+          debugPrint('❌ Malformed media ref: ${widget.message.id}');
+          return null;
+        }
+        debugPrint('📥 Downloading media token: ${ref.token}');
 
         final encryptedBlob = await MediaUploadService.downloadImage(
-          token,
+          ref.token,
           onProgress: (progress) {
             _downloadProgress.value = progress;
           },
@@ -1663,17 +1736,18 @@ class _ChatMessageBubbleState extends State<ChatMessageBubble> {
 
         if (encryptedBlob == null) {
           // 410 Gone — server deleted after first download or TTL expired
-          debugPrint('⚠️ Media expired or already downloaded: $token');
+          debugPrint('⚠️ Media expired or already downloaded: ${ref.token}');
           _isExpired.value = true;
           return null;
         }
 
-        // Decrypt (XOR) → base64 string → image bytes
-        final base64Image = EncryptionService.decryptMessage(encryptedBlob);
-        final imageBytes = await compute(_decodeBase64Image, base64Image);
+        // AES-256-GCM (digest-verified) or legacy XOR for old blobs
+        final imageBytes =
+            await MediaCrypto.decryptForRef(encryptedBlob, ref) ??
+                Uint8List(0);
 
         if (imageBytes.isEmpty) {
-          debugPrint('❌ Decoded image is empty for token: $token');
+          debugPrint('❌ Decoded image is empty for token: ${ref.token}');
           return null;
         }
 
@@ -2047,31 +2121,13 @@ class _ChatMessageBubbleState extends State<ChatMessageBubble> {
     );
   }
 
-  bool _hasLinks(String text) {
-    // Enhanced regex to catch more URL patterns including complex paths
-    final urlRegex = RegExp(
-      r'(?:(?:https?|ftp):\/\/)?(?:www\.)?[a-zA-Z0-9-]+\.[a-zA-Z]{2,}(?:[\/\w\.-]*)*\/?(?:\?[^\s]*)?(?:\#[^\s]*)?',
-      caseSensitive: false,
-    );
-    return urlRegex.hasMatch(text);
-  }
+  bool _hasLinks(String text) =>
+      UrlPreviewService.urlMatches(text).isNotEmpty;
 
   List<String> _extractLinks(String text) {
-    // Enhanced regex to catch more URL patterns including complex paths
-    final urlRegex = RegExp(
-      r'(?:(?:https?|ftp):\/\/)?(?:www\.)?[a-zA-Z0-9-]+\.[a-zA-Z]{2,}(?:[\/\w\.-]*)*\/?(?:\?[^\s]*)?(?:\#[^\s]*)?',
-      caseSensitive: false,
-    );
-
     final links = <String>[];
 
-    for (final match in urlRegex.allMatches(text)) {
-      var url = match.group(0)!;
-
-      // Add https:// if missing for proper URL launching
-      if (!url.startsWith('http') && !url.startsWith('ftp')) {
-        url = 'https://$url';
-      }
+    for (final url in UrlPreviewService.findUrls(text)) {
       links.add(url);
       debugPrint('🔗 Extracted URL: $url');
     }
@@ -2240,8 +2296,53 @@ class _ChatMessageBubbleState extends State<ChatMessageBubble> {
     );
   }
 
+  /// Resolve the owning ChatController if the chat screen is mounted —
+  /// delete/edit actions need it; reactions/reply tolerate its absence.
+  ChatController? _tryFindChatController() {
+    try {
+      return Get.find<ChatController>();
+    } catch (_) {
+      return null;
+    }
+  }
+
+  /// WhatsApp-style confirm for the irreversible "Delete for Everyone".
+  void _confirmDeleteForEveryone(BuildContext context) {
+    final controller = _tryFindChatController();
+    if (controller == null) return;
+    Get.dialog(
+      AlertDialog(
+        title: const Text('Delete message?'),
+        content: const Text(
+          'This message will be deleted for everyone in this chat.',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Get.back(),
+            child: const Text('Cancel'),
+          ),
+          TextButton(
+            onPressed: () {
+              Get.back();
+              controller.deleteMessageForEveryone(widget.message.id);
+            },
+            child: const Text(
+              'Delete for Everyone',
+              style: TextStyle(color: Colors.red),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
   void _showMessageOptions(BuildContext context, bool hasLinks) {
     final links = _extractLinks(widget.message.content);
+    final isDeleted = widget.message.isDeletedForEveryone;
+    final chatController = _tryFindChatController();
+    final canEdit = !isDeleted &&
+        chatController != null &&
+        chatController.canEditMessage(widget.message);
 
     Get.bottomSheet(
       Container(
@@ -2256,7 +2357,8 @@ class _ChatMessageBubbleState extends State<ChatMessageBubble> {
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
               // Emoji reaction bar (WhatsApp-style)
-              if (!widget.message.isCall &&
+              if (!isDeleted &&
+                  !widget.message.isCall &&
                   widget.message.type != MessageType.system) ...[
                 Center(child: _buildReactionBar()),
                 const SizedBox(height: 16),
@@ -2286,7 +2388,7 @@ class _ChatMessageBubbleState extends State<ChatMessageBubble> {
               // const SizedBox(height: 20),
 
               // Reply button - not on call cards (nothing meaningful to quote)
-              if (!widget.message.isCall) ...[
+              if (!isDeleted && !widget.message.isCall) ...[
                 SizedBox(
                   width: double.infinity,
                   child: ElevatedButton.icon(
@@ -2321,8 +2423,8 @@ class _ChatMessageBubbleState extends State<ChatMessageBubble> {
                 const SizedBox(height: 12),
               ],
 
-              // Action buttons
-              if (hasLinks && links.isNotEmpty) ...[
+              // Action buttons — hidden once the message is tombstoned
+              if (!isDeleted && hasLinks && links.isNotEmpty) ...[
                 // Link actions only
                 Row(
                   children: [
@@ -2359,7 +2461,7 @@ class _ChatMessageBubbleState extends State<ChatMessageBubble> {
                     ),
                   ],
                 ),
-              ] else ...[
+              ] else if (!isDeleted) ...[
                 // Text copy only (when no links)
                 SizedBox(
                   width: double.infinity,
@@ -2383,8 +2485,82 @@ class _ChatMessageBubbleState extends State<ChatMessageBubble> {
               ],
               const SizedBox(height: 8),
 
+              // Edit — own text messages inside the 15-minute window only
+              if (canEdit) ...[
+                SizedBox(
+                  width: double.infinity,
+                  child: ElevatedButton.icon(
+                    onPressed: () {
+                      Get.back();
+                      chatController.startEdit(widget.message);
+                    },
+                    icon: const Icon(
+                      Icons.edit_outlined,
+                      size: 18,
+                      color: Colors.white,
+                    ),
+                    label: const Text('Edit'),
+                    style: ElevatedButton.styleFrom(
+                      backgroundColor: AppColors.primary,
+                      foregroundColor: Colors.white,
+                      padding: const EdgeInsets.symmetric(vertical: 12),
+                    ),
+                  ),
+                ),
+                const SizedBox(height: 8),
+              ],
+
+              // Delete for Everyone — own, non-deleted messages only
+              if (widget.message.isMe && !isDeleted) ...[
+                SizedBox(
+                  width: double.infinity,
+                  child: ElevatedButton.icon(
+                    onPressed: () {
+                      Get.back();
+                      _confirmDeleteForEveryone(context);
+                    },
+                    icon: const Icon(
+                      Icons.delete_forever_outlined,
+                      size: 18,
+                      color: Colors.white,
+                    ),
+                    label: const Text('Delete for Everyone'),
+                    style: ElevatedButton.styleFrom(
+                      backgroundColor: Colors.red.shade600,
+                      foregroundColor: Colors.white,
+                      padding: const EdgeInsets.symmetric(vertical: 12),
+                    ),
+                  ),
+                ),
+                const SizedBox(height: 8),
+              ],
+
+              // Delete for Me — always available (including tombstones)
+              SizedBox(
+                width: double.infinity,
+                child: ElevatedButton.icon(
+                  onPressed: () {
+                    Get.back();
+                    chatController
+                        ?.deleteMessageForMe(widget.message.id);
+                  },
+                  icon: const Icon(
+                    Icons.delete_outline,
+                    size: 18,
+                    color: Colors.red,
+                  ),
+                  label: const Text('Delete for Me'),
+                  style: ElevatedButton.styleFrom(
+                    backgroundColor: Colors.red.shade50,
+                    foregroundColor: Colors.red.shade700,
+                    padding: const EdgeInsets.symmetric(vertical: 12),
+                    elevation: 0,
+                  ),
+                ),
+              ),
+
               // Report message button
-              if (!widget.message.isMe) ...[
+              if (!isDeleted && !widget.message.isMe) ...[
                 const SizedBox(height: 4),
                 SizedBox(
                   width: double.infinity,
@@ -2538,16 +2714,6 @@ class _ChatMessageBubbleState extends State<ChatMessageBubble> {
         chatController.scrollToMessage(widget.message.replyTo!.messageId);
       },
     );
-  }
-}
-
-/// Decodes a base64 string to raw bytes. Runs in a background isolate via
-/// [compute] so decoding large files doesn't block the UI thread.
-Uint8List _decodeBase64File(String base64String) {
-  try {
-    return base64Decode(base64String);
-  } catch (_) {
-    return Uint8List(0);
   }
 }
 
