@@ -287,12 +287,24 @@ class ConnectionRequestService extends GetxService {
     debugPrint('  - requestId: $requestId');
     debugPrint('  - timestamp: $timestamp');
 
-    // Extract message content if present
+    // Extract message content if present — unified decoder handles
+    // v2/v3 sealed envelopes AND legacy XOR; an undecryptable payload is
+    // dropped rather than persisted as raw ciphertext.
     String? messageContent;
     final encryptedPayload = data['encryptedPayload'] as String?;
     if (encryptedPayload != null && encryptedPayload.isNotEmpty) {
-      messageContent = SocketService.decryptMessage(encryptedPayload);
-      debugPrint('🔍 Connection request carries an encrypted first message');
+      final envelope = await SocketService.decryptIncomingEnvelope(
+        claimedSenderId: senderDeviceId,
+        payload: encryptedPayload,
+      );
+      if (envelope != null) {
+        messageContent = envelope.text;
+        debugPrint('🔍 Connection request carries an encrypted first message');
+      } else {
+        debugPrint(
+          '⚠️ Connection request payload could not be decrypted — dropping it',
+        );
+      }
     }
 
     // Check if we already have a chat with this user

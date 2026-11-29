@@ -1824,7 +1824,10 @@ class SocketService extends GetxService {
         payload: payload,
       );
     }
-    if (payload.startsWith(kV2Prefix) || payload.startsWith(kV2sPrefix)) {
+    if (payload.startsWith(kV2Prefix) ||
+        payload.startsWith(kV2sPrefix) ||
+        payload.startsWith(kV3Prefix) ||
+        payload.startsWith(kV3sPrefix)) {
       // No crypto engine in this context (e.g. FCM bg isolate) — caller
       // falls back to its placeholder path.
       return Future.value(null);

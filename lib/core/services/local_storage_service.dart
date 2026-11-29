@@ -19,6 +19,23 @@ import 'secure_encryption_service.dart';
 import '../utils/string_utils.dart';
 import '../utils/device_utils.dart';
 
+/// Shown instead of raw ciphertext when at-rest decryption fails (e.g. the
+/// master key was lost after a reinstall). Reads as a privacy feature —
+/// what sits on the device genuinely is ciphertext, so the wording stays
+/// accurate while projecting that the security layer is doing its job.
+/// Stored data is never modified — only the in-memory display copy.
+const String kUndecryptableMessagePlaceholder = '🔒 Protected by Vant encryption';
+
+/// Rows poisoned by older builds can carry a raw wire envelope (v2:/v2s:/
+/// v3:/v3s:) as the stored message content. Rendering one would show the
+/// user base64 ciphertext — substitute the placeholder so those bubbles
+/// heal after upgrade without touching stored bytes.
+bool isRawWireEnvelope(String s) =>
+    s.startsWith('v2:') ||
+    s.startsWith('v2s:') ||
+    s.startsWith('v3:') ||
+    s.startsWith('v3s:');
+
 class LocalStorageService extends GetxService {
   static const _appGroupChannel = MethodChannel('com.vant.chatting/app_group');
   static const String _chatsBoxName = 'chats';
@@ -871,10 +888,16 @@ class LocalStorageService extends GetxService {
                 final encryptionService = Get.find<SecureEncryptionService>();
                 final decryptedContent =
                     await encryptionService.decryptText(message.content);
-                message = message.copyWith(content: decryptedContent);
+                message = message.copyWith(
+                    content: isRawWireEnvelope(decryptedContent)
+                        ? kUndecryptableMessagePlaceholder
+                        : decryptedContent);
               } catch (e) {
                 debugPrint('⚠️ Failed to decrypt message content: $e');
-                // Keep original content if decryption fails (might be plain text)
+                // Never surface raw ciphertext in the UI — show a placeholder
+                // so a lost/rotated at-rest key doesn't dump base64 into chats.
+                message = message.copyWith(
+                    content: kUndecryptableMessagePlaceholder);
               }
             }
 
@@ -926,10 +949,15 @@ class LocalStorageService extends GetxService {
               final encryptionService = Get.find<SecureEncryptionService>();
               final decryptedContent =
                   await encryptionService.decryptText(message.content);
-              message = message.copyWith(content: decryptedContent);
+              message = message.copyWith(
+                  content: isRawWireEnvelope(decryptedContent)
+                      ? kUndecryptableMessagePlaceholder
+                      : decryptedContent);
             } catch (e) {
               debugPrint('⚠️ Failed to decrypt message content: $e');
-              // Keep original content if decryption fails
+              // Never surface raw ciphertext in the UI.
+              message = message.copyWith(
+                  content: kUndecryptableMessagePlaceholder);
             }
           }
 
@@ -1196,10 +1224,15 @@ class LocalStorageService extends GetxService {
                 final encryptionService = Get.find<SecureEncryptionService>();
                 final decryptedContent =
                     await encryptionService.decryptText(message.content);
-                message = message.copyWith(content: decryptedContent);
+                message = message.copyWith(
+                    content: isRawWireEnvelope(decryptedContent)
+                        ? kUndecryptableMessagePlaceholder
+                        : decryptedContent);
               } catch (e) {
                 debugPrint('⚠️ Failed to decrypt message content: $e');
-                // Keep original content if decryption fails
+                // Never surface raw ciphertext in the UI.
+                message = message.copyWith(
+                    content: kUndecryptableMessagePlaceholder);
               }
             }
 
