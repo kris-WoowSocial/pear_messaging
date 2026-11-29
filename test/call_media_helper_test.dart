@@ -229,7 +229,7 @@ void main() {
       actions.indexOf('Obx('),
       lessThan(actions.indexOf('videoCalling.value')),
     );
-    expect(actions, contains('Icon(Icons.videocam'));
+    expect(actions, contains('Icon(Icons.video_call_outlined'));
     expect(
       startup.indexOf('Get.put(FeatureFlagService(), permanent: true)'),
       lessThan(startup.indexOf('earlySocketService.init(deviceId)')),

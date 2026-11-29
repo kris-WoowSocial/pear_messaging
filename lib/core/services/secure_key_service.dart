@@ -1,5 +1,6 @@
 import 'dart:convert';
 import 'dart:math';
+import 'package:cryptography/cryptography.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:get/get.dart';
@@ -54,10 +55,35 @@ class SecureKeyService extends GetxService {
 
   /// Initialize or retrieve the master encryption key
   Future<void> _initializeMasterKey() async {
-    try {
-      // Check if key already exists
-      final existingKey = await _secureStorage.read(key: _masterKeyAlias);
+    // Read with retries — iOS Keychain can transiently refuse reads
+    // (errSecInteractionNotAllowed while locked, service hiccups). Three
+    // attempts cover the common transient case without stalling startup.
+    String? existingKey;
+    Object? readError;
+    for (var attempt = 0; attempt < 3; attempt++) {
+      try {
+        existingKey = await _secureStorage.read(key: _masterKeyAlias);
+        readError = null;
+        break;
+      } catch (e) {
+        readError = e;
+        await Future.delayed(Duration(milliseconds: 150 * (attempt + 1)));
+      }
+    }
 
+    if (readError != null) {
+      // Storage itself failed — do NOT substitute a throwaway key. Writing
+      // under it would encrypt new messages with a key that dies with the
+      // process (permanent loss); reading under it shows ciphertext. Stay
+      // degraded: key ops throw, saves fall back to plaintext, reads show
+      // a placeholder, and the real key likely returns on the next launch.
+      debugPrint(
+          '❌ Secure storage unavailable after retries: $readError — degraded mode, no key swap');
+      useHardwareBacking.value = false;
+      return;
+    }
+
+    try {
       if (existingKey != null) {
         // Verify key version for future migrations
         final versionStr = await _secureStorage.read(key: _keyVersionKey);
@@ -78,10 +104,20 @@ class SecureKeyService extends GetxService {
 
       // Check if hardware backing is available
       useHardwareBacking.value = await _checkHardwareBacking();
+
+      // Log a truncated hash fingerprint so we can detect a silent key
+      // change across installs (data loss shows as undecryptable history).
+      // Hashing avoids leaking key material into logs.
+      if (_cachedMasterKey != null) {
+        final digest =
+            await Sha256().hash(_cachedMasterKey!);
+        final fp = base64Encode(digest.bytes.sublist(0, 6));
+        debugPrint('🔐 Master key fingerprint: $fp');
+      }
     } catch (e) {
-      debugPrint('❌ Failed to initialize master key: $e');
-      // Fallback: generate temporary key (less secure but functional)
-      await _generateFallbackKey();
+      // e.g. write failure while generating — same degraded outcome.
+      debugPrint('❌ Failed to initialize master key: $e — degraded mode');
+      useHardwareBacking.value = false;
     }
   }
 
@@ -104,20 +140,6 @@ class SecureKeyService extends GetxService {
 
     _cachedMasterKey = keyBytes;
     debugPrint('✅ Master key generated and stored securely');
-  }
-
-  /// Fallback key generation if secure storage fails
-  Future<void> _generateFallbackKey() async {
-    debugPrint('⚠️ Using fallback key generation (less secure)');
-
-    final keyBytes = Uint8List(32);
-    final random = Random.secure();
-    for (int i = 0; i < 32; i++) {
-      keyBytes[i] = random.nextInt(256);
-    }
-
-    _cachedMasterKey = keyBytes;
-    useHardwareBacking.value = false;
   }
 
   /// Migrate key to new version if needed

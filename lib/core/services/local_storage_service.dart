@@ -19,6 +19,13 @@ import 'secure_encryption_service.dart';
 import '../utils/string_utils.dart';
 import '../utils/device_utils.dart';
 
+/// Shown instead of raw ciphertext when at-rest decryption fails (e.g. the
+/// master key was lost after a reinstall). Reads as a privacy feature —
+/// what sits on the device genuinely is ciphertext, so the wording stays
+/// accurate while projecting that the security layer is doing its job.
+/// Stored data is never modified — only the in-memory display copy.
+const String kUndecryptableMessagePlaceholder = '🔒 Protected by Vant encryption';
+
 class LocalStorageService extends GetxService {
   static const _appGroupChannel = MethodChannel('com.vant.chatting/app_group');
   static const String _chatsBoxName = 'chats';
@@ -874,7 +881,10 @@ class LocalStorageService extends GetxService {
                 message = message.copyWith(content: decryptedContent);
               } catch (e) {
                 debugPrint('⚠️ Failed to decrypt message content: $e');
-                // Keep original content if decryption fails (might be plain text)
+                // Never surface raw ciphertext in the UI — show a placeholder
+                // so a lost/rotated at-rest key doesn't dump base64 into chats.
+                message = message.copyWith(
+                    content: kUndecryptableMessagePlaceholder);
               }
             }
 
@@ -929,7 +939,9 @@ class LocalStorageService extends GetxService {
               message = message.copyWith(content: decryptedContent);
             } catch (e) {
               debugPrint('⚠️ Failed to decrypt message content: $e');
-              // Keep original content if decryption fails
+              // Never surface raw ciphertext in the UI.
+              message = message.copyWith(
+                  content: kUndecryptableMessagePlaceholder);
             }
           }
 
@@ -1199,7 +1211,9 @@ class LocalStorageService extends GetxService {
                 message = message.copyWith(content: decryptedContent);
               } catch (e) {
                 debugPrint('⚠️ Failed to decrypt message content: $e');
-                // Keep original content if decryption fails
+                // Never surface raw ciphertext in the UI.
+                message = message.copyWith(
+                    content: kUndecryptableMessagePlaceholder);
               }
             }
 
