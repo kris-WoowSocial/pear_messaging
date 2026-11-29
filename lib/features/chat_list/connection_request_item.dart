@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:get/get.dart';
 import '../../core/services/connection_request_service.dart';
+import '../../core/services/local_storage_service.dart';
 import '../../storage/models/connection_request_entity.dart';
 import '../../storage/models/message_entity.dart';
 import '../../widgets/vant_avatar.dart';
@@ -38,7 +39,9 @@ class _ConnectionRequestItemState extends State<ConnectionRequestItem> {
       if (widget.request.messageType == MessageType.image) {
         displayMessage = '📷 Photo';
       } else {
-        displayMessage = widget.request.messageContent!;
+        displayMessage = isRawWireEnvelope(widget.request.messageContent!)
+            ? kUndecryptableMessagePlaceholder
+            : widget.request.messageContent!;
         // Truncate long messages
         if (displayMessage.length > 50) {
           displayMessage = '${displayMessage.substring(0, 50)}...';

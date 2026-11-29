@@ -49,16 +49,68 @@ class AppUpdateService extends GetxService {
     try {
       isCheckingForUpdate.value = true;
 
-      // Platform-specific update check
-      if (Platform.isAndroid) {
-        await _checkPlayStoreUpdate();
-      } else if (Platform.isIOS) {
-        await _checkAppStoreUpdate();
+      if (!Platform.isAndroid && !Platform.isIOS) return;
+
+      // Our backend is authoritative — it answers instantly and works for
+      // TestFlight installs too (the App Store lookup API only sees publicly
+      // released apps). Store checks are kept as fallback.
+      final platform = Platform.isIOS ? 'ios' : 'android';
+      final handled = await _checkBackendVersion(platform);
+      if (!handled) {
+        if (Platform.isAndroid) {
+          await _checkPlayStoreUpdate();
+        } else if (Platform.isIOS) {
+          await _checkAppStoreUpdate();
+        }
       }
     } catch (e) {
       debugPrint('❌ Error checking for updates: $e');
     } finally {
       isCheckingForUpdate.value = false;
+    }
+  }
+
+  /// Check our backend for the latest/required version.
+  ///
+  /// Returns true when the backend answered (either "update" or "up to
+  /// date"); false on any failure so the caller can fall back to the store
+  /// APIs. '0.0.0' from an unconfigured server always reads as up-to-date.
+  Future<bool> _checkBackendVersion(String platform) async {
+    try {
+      final url =
+          '${NetworkConstants.apiBaseUrl}/api/app/version?platform=$platform';
+      final response =
+          await http.get(Uri.parse(url)).timeout(const Duration(seconds: 5));
+
+      if (response.statusCode != 200) return false;
+
+      final data = jsonDecode(response.body);
+      final latest = data['latestVersion']?.toString() ?? '';
+      // '0.0.0' is the unconfigured sentinel — the backend has no opinion,
+      // so defer to the store checks (Play Store answers by itself).
+      if (latest.isEmpty || _versionToNumber(latest) == 0) return false;
+
+      final latestCode = _versionToNumber(latest);
+      final currentCode = _versionToNumber(_currentVersion);
+
+      debugPrint(
+        '📱 Backend version check ($platform): latest=$latest ($latestCode), '
+        'installed=$_currentVersion ($currentCode)',
+      );
+
+      if (latestCode > currentCode) {
+        debugPrint('🔄 Update required by backend');
+        updateAvailable.value = true;
+        isForceUpdate.value = true;
+        _showCustomUpdateDialog();
+      } else {
+        debugPrint('✅ App is up to date (backend)');
+        updateAvailable.value = false;
+      }
+      return true;
+    } catch (e) {
+      debugPrint('⚠️ Backend version check failed, will try store APIs: $e');
+      return false;
     }
   }
 
