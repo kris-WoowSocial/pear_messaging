@@ -56,6 +56,8 @@ class LocalStorageService extends GetxService {
       'deferred_deeplink_checked';
   static const String _prefsSilenceUnknownCallersKey =
       'silence_unknown_callers';
+  static const String _prefsHideNotificationPreviewKey =
+      'hide_notification_preview';
 
   late Box _chatsBox;
   late Box _messagesBox;
@@ -267,6 +269,19 @@ class LocalStorageService extends GetxService {
 
   Future<void> setSilenceUnknownCallers(bool enabled) async {
     await _prefs.setBool(_prefsSilenceUnknownCallersKey, enabled);
+  }
+
+  // "Hide message content in notifications" (Settings → Advanced): when
+  // on, push notifications show only 'You have a new encrypted message'
+  // instead of the real text. Enforced server-side via privacyPrefs —
+  // the receiver's flag decides what the push carries. Effective value:
+  // forced ON while strict mode is active.
+  bool get hideNotificationPreview =>
+      strictAccountSettings ||
+      (_prefs.getBool(_prefsHideNotificationPreviewKey) ?? false);
+
+  Future<void> setHideNotificationPreview(bool enabled) async {
+    await _prefs.setBool(_prefsHideNotificationPreviewKey, enabled);
   }
 
   // Play Install Referrer is a one-time query — once consumed (or found

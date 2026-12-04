@@ -26,6 +26,7 @@ class _AdvancedPrivacyScreenState extends State<AdvancedPrivacyScreen> {
   final RxBool _blockUnknown = false.obs;
   final RxBool _protectIp = false.obs;
   final RxBool _disablePreviews = false.obs;
+  final RxBool _hideNotifPreview = false.obs;
   final RxBool _strict = false.obs;
 
   @override
@@ -34,6 +35,7 @@ class _AdvancedPrivacyScreenState extends State<AdvancedPrivacyScreen> {
     _blockUnknown.value = _storage.blockUnknownMessages;
     _protectIp.value = _storage.protectCallIpAddress;
     _disablePreviews.value = _storage.disableLinkPreviews;
+    _hideNotifPreview.value = _storage.hideNotificationPreview;
     _strict.value = _storage.strictAccountSettings;
   }
 
@@ -61,6 +63,12 @@ class _AdvancedPrivacyScreenState extends State<AdvancedPrivacyScreen> {
     _disablePreviews.value = v;
   }
 
+  Future<void> _setHideNotifPreview(bool v) async {
+    await _storage.setHideNotificationPreview(v);
+    _hideNotifPreview.value = v;
+    _syncPrefsToServer();
+  }
+
   Future<void> _openStrict() async {
     await Get.to(() => const StrictAccountSettingsScreen());
     // Strict toggling writes the subordinate prefs directly — refresh
@@ -68,6 +76,7 @@ class _AdvancedPrivacyScreenState extends State<AdvancedPrivacyScreen> {
     _blockUnknown.value = _storage.blockUnknownMessages;
     _protectIp.value = _storage.protectCallIpAddress;
     _disablePreviews.value = _storage.disableLinkPreviews;
+    _hideNotifPreview.value = _storage.hideNotificationPreview;
     _strict.value = _storage.strictAccountSettings;
     _syncPrefsToServer();
   }
@@ -374,6 +383,31 @@ class _AdvancedPrivacyScreenState extends State<AdvancedPrivacyScreen> {
                             heading: 'Links still work normally',
                             body:
                                 'With this on, links are sent as plain clickable URLs. Nothing is fetched and no external requests are made — the link simply opens when tapped.',
+                          ),
+                        ],
+                      ),
+                    ),
+                    const Divider(height: 1, color: AppColors.divider),
+                    _privacySwitch(
+                      title: 'Hide message content in notifications',
+                      subtitle:
+                          'Push notifications will show "You have a new encrypted message" instead of the sender\'s name and message text on your lock screen.',
+                      value: strict || _hideNotifPreview.value,
+                      onChanged: strict ? null : _setHideNotifPreview,
+                      onLearnMore: () => _showLearnMore(
+                        title: 'About notification privacy',
+                        points: const [
+                          (
+                            icon: Icons.notifications_off_outlined,
+                            heading: 'Nothing readable on the lock screen',
+                            body:
+                                'When on, notifications only say you received an encrypted message. Nobody glancing at your phone can read who wrote or what was said.',
+                          ),
+                          (
+                            icon: Icons.notifications_active_outlined,
+                            heading: 'Off shows the real message',
+                            body:
+                                'With this off, notifications show the sender\'s name and a preview of the message text — convenient, but visible to anyone who sees your screen.',
                           ),
                         ],
                       ),

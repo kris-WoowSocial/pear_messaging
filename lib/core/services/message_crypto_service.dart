@@ -34,6 +34,7 @@ class DecryptedEnvelope {
   int? get duration => (payload['d'] as num?)?.toInt();
   String? get waveformData => payload['w'] as String?;
   bool get disablePreview => payload['np'] == 1;
+  bool get isForwarded => payload['fwd'] == 1;
 }
 
 /// Wire prefixes.

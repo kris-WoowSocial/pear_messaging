@@ -287,8 +287,7 @@ class _PearMessagingAppState extends State<PearMessagingApp>
         },
         unknownRoute: GetPage(
           name: '/unknown',
-          page: () =>
-              const Scaffold(body: Center(child: CircularProgressIndicator())),
+          page: () => const _RouteFallbackScreen(),
         ),
         routingCallback: (routing) {
           if (routing?.current == null) {
@@ -300,4 +299,33 @@ class _PearMessagingAppState extends State<PearMessagingApp>
       ),
     );
   }
+}
+
+/// Catch-all for routes the router can't resolve. Android pushes the raw
+/// deep-link URI (e.g. `vantchat://chat?device_id=...`) to Dart as a route
+/// via FlutterActivity.onNewIntent — landing here would leave the user on
+/// a dead spinner while DeepLinkService (MethodChannel path) does the real
+/// work. Redirect to the main screen instead; the pending-invitation flow
+/// surfaces the connection request there.
+class _RouteFallbackScreen extends StatefulWidget {
+  const _RouteFallbackScreen();
+
+  @override
+  State<_RouteFallbackScreen> createState() => _RouteFallbackScreenState();
+}
+
+class _RouteFallbackScreenState extends State<_RouteFallbackScreen> {
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted && Get.currentRoute == '/unknown') {
+        Get.offAllNamed(AppRoutes.main);
+      }
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) =>
+      const Scaffold(body: Center(child: CircularProgressIndicator()));
 }

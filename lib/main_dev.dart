@@ -21,6 +21,7 @@ import 'core/services/url_preview_service.dart';
 import 'core/services/local_storage_service.dart';
 import 'core/services/message_crypto_service.dart';
 import 'core/services/group_crypto_service.dart';
+import 'core/services/message_outbox_service.dart';
 import 'core/services/socket_service.dart';
 import 'core/services/local_auth_service.dart';
 import 'core/services/block_service.dart';
@@ -35,6 +36,7 @@ import 'core/services/membership_service.dart';
 import 'core/services/notification_service.dart';
 
 import 'core/services/stripe_subscription_service.dart';
+import 'core/services/license_service.dart';
 import 'core/services/report_service.dart';
 import 'core/services/api_service.dart';
 import 'core/services/app_lifecycle_service.dart';
@@ -133,6 +135,7 @@ Future<void> initializeCriticalServices() async {
   // LocalStorageService, used by SocketService send/intake paths.
   Get.put(MessageCryptoService());
   Get.put(GroupCryptoService());
+  Get.put(MessageOutboxService());
 
   final earlySocketService = Get.put(SocketService());
   earlySocketService.init(deviceId);
@@ -419,6 +422,15 @@ void initializeNonCriticalServices() async {
       debugPrint('❌ StripeSubscriptionService initialization failed: $e');
       debugPrint('⚠️ App will continue without the Stripe subscription flow');
       return Get.put(StripeSubscriptionService());
+    }),
+  );
+
+  // License redemption service (.vantlic upload in Profile)
+  futures.add(
+    Get.putAsync(() => LicenseService().init()).catchError((e) {
+      debugPrint('❌ LicenseService initialization failed: $e');
+      debugPrint('⚠️ App will continue without license redemption');
+      return Get.put(LicenseService());
     }),
   );
 

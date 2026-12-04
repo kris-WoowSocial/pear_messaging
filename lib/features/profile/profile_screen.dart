@@ -7,6 +7,7 @@ import '../../core/constants/app_sizes.dart';
 import '../../core/constants/network_constants.dart';
 import '../../core/services/review_service.dart';
 import '../../core/services/membership_service.dart';
+import '../../core/services/license_service.dart';
 import '../../core/services/deep_link_service.dart';
 import '../../core/utils/string_utils.dart';
 import '../../routes/app_routes.dart';
@@ -270,19 +271,24 @@ class ProfileScreen extends GetView<ProfileController> {
                     _buildMembershipCard(context),
                     const SizedBox(height: AppSizes.paddingM),
                     _buildSectionCard(
-                      title: 'Security',
+                      title: 'Premium',
                       children: [
-                        Obx(
-                          () => _buildSwitchTile(
-                            icon: Icons.fingerprint,
-                            iconColor: AppColors.primaryDark,
-                            title: 'App Lock',
-                            subtitle: 'Require authentication to open app',
-                            value: controller.isAuthEnabled.value,
-                            onChanged: controller.toggleAuth,
-                          ),
+                        _buildActionTile(
+                          icon: Icons.upload_file_rounded,
+                          iconColor: AppColors.primary,
+                          title: 'Upload License',
+                          subtitle:
+                              'Redeem a .vantlic file purchased on vant.chat',
+                          trailing: const Icon(Icons.arrow_forward_ios,
+                              size: 14, color: AppColors.textSecondary),
+                          onTap: _uploadLicense,
                         ),
-                        _divider(),
+                      ],
+                    ),
+                    const SizedBox(height: AppSizes.paddingM),
+                    _buildSectionCard(
+                      title: 'Security & Other',
+                      children: [
                         _buildActionTile(
                           icon: Icons.tune,
                           iconColor: AppColors.primaryDark,
@@ -294,37 +300,7 @@ class ProfileScreen extends GetView<ProfileController> {
                           onTap: () =>
                               Get.to(() => const AdvancedPrivacyScreen()),
                         ),
-                      ],
-                    ),
-                    const SizedBox(height: AppSizes.paddingM),
-                    _buildSectionCard(
-                      title: 'Account',
-                      children: [
-                        Obx(() {
-                          final influencer = controller.linkedInfluencer.value;
-                          final isLinked = influencer != null &&
-                              influencer['status'] == 'active';
-                          return _buildActionTile(
-                            icon: isLinked ? Icons.check_circle : Icons.link,
-                            iconColor:
-                                isLinked ? AppColors.success : AppColors.info,
-                            title: isLinked
-                                ? 'Linked: ${influencer['name']}'
-                                : 'Link Influencer Account',
-                            subtitle: isLinked
-                                ? 'Code: ${influencer['referralCode']}'
-                                : 'Enter token from influencer dashboard',
-                            trailing: isLinked
-                                ? const Icon(Icons.check,
-                                    size: 18, color: AppColors.success)
-                                : const Icon(Icons.arrow_forward_ios,
-                                    size: 14, color: AppColors.textSecondary),
-                            onTap: isLinked
-                                ? null
-                                : () => _showLinkInfluencerDialog(context),
-                          );
-                        }),
-                        _divider(),
+                          _divider(),
                         _buildActionTile(
                           icon: Icons.delete_sweep_outlined,
                           iconColor: AppColors.warning,
@@ -336,6 +312,7 @@ class ProfileScreen extends GetView<ProfileController> {
                         ),
                       ],
                     ),
+                   
                     const SizedBox(height: AppSizes.paddingM),
                     _buildSectionCard(
                       title: 'Legal & Support',
@@ -406,6 +383,54 @@ class ProfileScreen extends GetView<ProfileController> {
           top: Radius.circular(AppSizes.radiusL),
         ),
       ),
+    );
+  }
+
+  /// Pick a .vantlic file and redeem it — activates Premium on success.
+  Future<void> _uploadLicense() async {
+    var progressShown = false;
+    final result = await Get.find<LicenseService>().pickAndRedeem(
+      onUploading: () {
+        progressShown = true;
+        Get.snackbar(
+          'License',
+          'Verifying license file…',
+          snackPosition: SnackPosition.BOTTOM,
+          duration: const Duration(seconds: 30),
+        );
+      },
+    );
+    if (progressShown) Get.closeCurrentSnackbar();
+    if (result.isCancelled) return;
+    if (result.isAlreadyRedeemed) {
+      Get.snackbar(
+        'License already used',
+        'This license file has already been redeemed on a device.',
+        snackPosition: SnackPosition.BOTTOM,
+        duration: const Duration(seconds: 4),
+        backgroundColor: Colors.orange.withValues(alpha: 0.15),
+      );
+      return;
+    }
+    if (!result.ok) {
+      Get.snackbar(
+        'License error',
+        result.errorMessage ?? 'Could not redeem this license',
+        snackPosition: SnackPosition.BOTTOM,
+        duration: const Duration(seconds: 4),
+        backgroundColor: Colors.red.withValues(alpha: 0.12),
+      );
+      return;
+    }
+    final d = result.expiresAt!;
+    Get.snackbar(
+      result.wasRestored ? 'License already redeemed' : 'Premium activated',
+      result.wasRestored
+          ? 'This license was already used here — Premium restored until ${d.day}/${d.month}/${d.year}'
+          : 'Your license is active until ${d.day}/${d.month}/${d.year}',
+      snackPosition: SnackPosition.BOTTOM,
+      duration: const Duration(seconds: 4),
+      backgroundColor: Colors.green.withValues(alpha: 0.15),
     );
   }
 

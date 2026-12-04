@@ -43,7 +43,7 @@ class CallEncryptionIndicator extends StatelessWidget {
         ),
       CallEncryptionState.encryptedUnverified => (
           Icons.lock,
-          'Encrypted, direct device-to-device link.\n'
+          'PQC Encrypted, direct device-to-device link.\n'
           'Because Vant works without servers, nobody—not even an AI—can intercept, save, or spy on what you say.',
           const Color(0xFF4CD964),
         ),

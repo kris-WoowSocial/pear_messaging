@@ -12,6 +12,7 @@ class MembershipService extends GetxService {
   static const String _membershipPurchaseDateKey = 'membership_purchase_date';
 
   static const String _typeSubscription = 'subscription';
+  static const String _typeLicense = 'license';
 
   static const int _freeMediaDays = 7;
 
@@ -156,6 +157,29 @@ class MembershipService extends GetxService {
 
     debugPrint(
         '✅ Membership restored: $selectedPlan, type: subscription, purchaseDate: $purchaseDate');
+  }
+
+  /// Activate Premium from a redeemed .vantlic license. Unlike
+  /// activateMembership (auto-renew subscription), a license has a real
+  /// end date — the signed server entitlement is the source of truth.
+  Future<void> activateLicensePremium({
+    required DateTime expiry,
+    required String purchaseId,
+  }) async {
+    final now = DateTime.now();
+    await _prefs.setString(_membershipStatusKey, 'premium');
+    await _prefs.setString(_membershipPlanKey, 'license');
+    await _prefs.setString(_membershipTypeKey, _typeLicense);
+    await _prefs.setInt(_membershipExpiryKey, expiry.millisecondsSinceEpoch);
+    await _prefs.setInt(_membershipPurchaseDateKey, now.millisecondsSinceEpoch);
+    await _prefs.setString('purchase_id', purchaseId);
+
+    status.value = 'premium';
+    plan.value = 'license';
+    membershipType.value = _typeLicense;
+    expiryDate.value = expiry;
+
+    debugPrint('✅ License premium activated, expires: $expiry');
   }
 
   Future<void> _expireMembership() async {

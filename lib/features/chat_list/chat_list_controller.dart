@@ -13,6 +13,7 @@ import '../../core/services/deep_link_service.dart';
 import '../../core/services/group_crypto_service.dart';
 import '../../core/services/local_storage_service.dart';
 import '../../core/services/membership_service.dart';
+import '../../core/services/message_outbox_service.dart';
 import '../../core/services/socket_service.dart';
 import '../../core/services/user_profile_cache.dart';
 import '../../core/services/badge_service.dart';
@@ -21,6 +22,7 @@ import '../../core/services/invitation_storage_service.dart';
 import '../../core/services/local_auth_service.dart';
 import '../../core/services/username_service.dart';
 import '../../core/services/username_sync_service.dart';
+import '../../core/utils/message_pipeline_log.dart';
 import '../../core/utils/string_utils.dart';
 import '../../storage/models/chat_entity.dart';
 import '../../storage/models/message_entity.dart';
@@ -409,6 +411,16 @@ class ChatListController extends GetxController {
     _socketService.onPendingMessages = _handlePendingMessages;
     _socketService.onGroupMessageReceived = _handleGroupMessage;
 
+    // WhatsApp-style outbox: whenever the socket (re)connects, flush any
+    // persisted 'sending' messages across ALL chats — including chats with
+    // no open ChatController, whose timers died with the screen.
+    ever(_socketService.isConnected, (bool connected) {
+      if (connected) _flushAllChatOutboxes();
+    });
+    if (_socketService.isConnected.value) {
+      _flushAllChatOutboxes();
+    }
+
     // Listen for group management events
     _socketService.onGroupCreated = _onGroupCreated;
     _socketService.onGroupMemberAdded = _onGroupMemberChange;
@@ -418,6 +430,53 @@ class ChatListController extends GetxController {
     _socketService.onGroupDissolved = _onGroupDissolved;
 
     _socketService.processPendingMessages();
+  }
+
+  /// Resend every persisted 'sending' message across all chats after a
+  /// socket (re)connect. Covers messages whose ChatController was closed
+  /// (its timers died with the screen) — without this they'd sit on the
+  /// clock forever until the chat is reopened.
+  Future<void> _flushAllChatOutboxes() async {
+    if (!Get.isRegistered<MessageOutboxService>()) return;
+    final outbox = Get.find<MessageOutboxService>();
+
+    for (final chat in _storageService.getAllChats()) {
+      try {
+        final chatMessages = await _storageService.getChatMessages(chat.id);
+        final pending = chatMessages
+            .where((m) =>
+                m.isMe &&
+                m.status == MessageStatus.sending &&
+                !m.content.endsWith(':pending'))
+            .toList();
+        if (pending.isEmpty) continue;
+
+        final isGroupChat = chat.isGroupChat;
+        final memberIds = chat.members
+            .map((m) => m.deviceId)
+            .where((id) => id.isNotEmpty)
+            .toList();
+
+        for (final msg in pending) {
+          if (!_socketService.isConnected.value) return;
+          final success = await outbox.resendMessage(
+            message: msg,
+            chatId: chat.id,
+            recipientDeviceId: chat.id,
+            isGroup: isGroupChat,
+            memberIds: memberIds,
+          );
+          if (success) {
+            await _storageService.updateMessageStatus(
+                msg.id, MessageStatus.sent);
+            foundation.debugPrint(
+                '✅ Global outbox flushed message: ${msg.id}');
+          }
+        }
+      } catch (e) {
+        foundation.debugPrint('⚠️ Outbox flush failed for chat ${chat.id}: $e');
+      }
+    }
   }
 
   /// Persist a peer's emoji reaction while no chat screen is open — storage
@@ -629,11 +688,20 @@ class ChatListController extends GetxController {
       payload: cipherText,
     );
     if (envelope == null) {
+      // Transient failures (identity announce / ratchet state not ready
+      // yet) must not poison the dedup set — otherwise every later
+      // redelivery of this messageId is skipped for the whole session.
+      _processedMessageIds.remove(messageId);
+      pipelineLog('decrypt_result', messageId: messageId, reason: 'fail');
       debugPrint('⚠️ Dropping undecryptable message $messageId');
       return;
     }
+    pipelineLog('decrypt_result', messageId: messageId, reason: 'ok');
     final senderId = envelope.senderId;
-    if (senderId.isEmpty) return;
+    if (senderId.isEmpty) {
+      _processedMessageIds.remove(messageId);
+      return;
+    }
 
     // Group sender-key distribution rides the pairwise channel as a
     // VGK1: control payload — store the key, never show a chat preview.
@@ -712,10 +780,12 @@ class ChatListController extends GetxController {
       // View-once flag — the "[1] Photo" tile must render (and never
       // pre-fetch) even when this message is saved outside an open chat.
       isViewOnce: envelope.isViewOnce || data['isViewOnce'] == true,
+      isForwarded: envelope.isForwarded || data['forwarded'] == true,
     );
 
     // Save message to storage
     await _storageService.saveMessage(message);
+    pipelineLog('db_persisted', messageId: messageId);
     debugPrint('💾 DEBUG: Message saved to storage');
 
     if (existingChatIndex == -1) {
@@ -998,6 +1068,7 @@ class ChatListController extends GetxController {
 
     // Collect message IDs for delivery acknowledgments
     final List<String> messageIdsToAck = [];
+    final List<Map<String, dynamic>> unprocessed = [];
 
     // Route each message through the full onMessageReceived chain so that
     // ChatController (if open) also adds the message to its list.
@@ -1030,11 +1101,10 @@ class ChatListController extends GetxController {
         continue;
       }
 
-      // Always collect for delivery acknowledgment — FCM may have saved the
-      // message while offline but never sent message_ack, so the sender never
-      // got a 'delivered' status. Sending the ack here fixes that.
-      messageIdsToAck.add(messageId);
-
+      // Route through the full onMessageReceived chain so that
+      // ChatController (if open) also adds the message to its list.
+      // If ChatController is not active, onMessageReceived == _handleIncomingMessage
+      // so the behavior is identical to before.
       if (!_messageExists(messageId)) {
         final handler = _socketService.onMessageReceived;
         if (handler != null) {
@@ -1048,6 +1118,21 @@ class ChatListController extends GetxController {
           '📋 Message already in Hive (FCM), skipping insert but sending ack: $messageId',
         );
       }
+
+      // ACK ONLY what actually persisted. Previously every pending id was
+      // acked unconditionally — a transient decrypt failure (identity
+      // announce not yet processed, ratchet state not ready right after
+      // register) permanently deleted the queue entry server-side and the
+      // message became a phantom: push seen, content never delivered.
+      // Unpersisted messages stay queued and retry on the next register.
+      if (_messageExists(messageId)) {
+        messageIdsToAck.add(messageId);
+      } else {
+        foundation.debugPrint(
+          '⏳ Pending message $messageId not persisted — leaving queued for retry',
+        );
+        unprocessed.add(message);
+      }
     }
 
     // Send delivery acknowledgments for all received messages
@@ -1058,6 +1143,38 @@ class ChatListController extends GetxController {
       for (final messageId in messageIdsToAck) {
         _socketService.sendMessageAck(messageId);
       }
+    }
+
+    // One-shot retry for messages that didn't persist on the first pass.
+    // Right after register, sealed (v3s) envelopes can fail to open because
+    // the peer's identity announce hasn't been processed yet — the queue
+    // entry survives server-side (no ack was sent), and identity state is
+    // normally settled within a few seconds.
+    if (unprocessed.isNotEmpty) {
+      foundation.debugPrint(
+        '🔁 Scheduling retry for ${unprocessed.length} unpersisted pending messages',
+      );
+      unawaited(Future.delayed(const Duration(seconds: 8), () async {
+        for (final message in unprocessed) {
+          final id = message['messageId']?.toString();
+          if (id == null || id.isEmpty || _messageExists(id)) continue;
+          final handler = _socketService.onMessageReceived;
+          try {
+            if (handler != null) {
+              final result = handler(message);
+              if (result is Future) await result;
+            } else {
+              await _handleIncomingMessage(message);
+            }
+          } catch (e) {
+            foundation.debugPrint('⚠️ Pending retry failed for $id: $e');
+            continue;
+          }
+          if (_messageExists(id)) {
+            _socketService.sendMessageAck(id);
+          }
+        }
+      }));
     }
   }
 
@@ -1104,14 +1221,22 @@ class ChatListController extends GetxController {
     // v2g:/v3g: group sender-key frames → AES-256-GCM under the sender's
     // group key; anything else is a legacy XOR payload handled inside
     // decryptForGroup.
-    final decryptedContent = Get.isRegistered<GroupCryptoService>()
+    final decrypted = Get.isRegistered<GroupCryptoService>()
         ? await Get.find<GroupCryptoService>().decryptForGroup(
               groupId: groupId,
               senderDeviceId: senderId,
               payload: cipherText,
-            ) ??
-            '🔒 Encrypted message'
+            )
         : SocketService.decryptMessage(cipherText);
+    if (decrypted == null) {
+      // Never persist a placeholder — '🔒 Encrypted message' used to be
+      // stored here, which permanently shadowed the real content via
+      // messageExists dedup. Drop + unmark so a redelivery can retry.
+      _processedMessageIds.remove(messageId);
+      debugPrint('⚠️ Group message $messageId undecryptable — dropped');
+      return;
+    }
+    final decryptedContent = decrypted;
     final messageTime = DateTime.fromMillisecondsSinceEpoch(timestamp);
     final isImageMessage = decryptedContent.startsWith('MEDIA:') ||
         decryptedContent.startsWith('IMAGE:');
@@ -1157,6 +1282,7 @@ class ChatListController extends GetxController {
       isMe: senderId == _storageService.deviceId,
       type: messageType,
       replyTo: replyToEntity,
+      isForwarded: data['forwarded'] == true,
     );
     await _storageService.saveMessage(message);
 

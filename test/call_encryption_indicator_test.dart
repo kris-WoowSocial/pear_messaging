@@ -35,7 +35,7 @@ void main() {
     expect(find.byIcon(Icons.lock), findsOne);
     expect(
       find.text(
-        'Encrypted, direct device-to-device link.\n'
+        'PQC Encrypted, direct device-to-device link.\n'
         'Because Vant works without servers, nobody—not even an AI—can '
         'intercept, save, or spy on what you say.',
       ),

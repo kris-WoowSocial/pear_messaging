@@ -42,6 +42,7 @@ class _StrictAccountSettingsScreenState
       await _storage.setProtectCallIpAddress(true);
       await _storage.setDisableLinkPreviews(true);
       await _storage.setSilenceUnknownCallers(true);
+      await _storage.setHideNotificationPreview(true);
     }
     _strict.value = enabled;
     try {
@@ -180,6 +181,10 @@ class _StrictAccountSettingsScreenState
                 _lockedRow(
                   Icons.link_off,
                   'Link previews are disabled so websites can\'t infer your IP address.',
+                ),
+                _lockedRow(
+                  Icons.notifications_off_outlined,
+                  'Push notifications hide the sender\'s name and message text.',
                 ),
                 _lockedRow(
                   Icons.phone_disabled_outlined,
