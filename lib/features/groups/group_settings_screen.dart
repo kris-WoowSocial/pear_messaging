@@ -7,6 +7,7 @@ import '../../core/services/local_storage_service.dart';
 import '../../core/utils/string_utils.dart';
 import '../../core/widgets/disposes_controller.dart';
 import '../../storage/models/group_member_entity.dart';
+import '../../widgets/vant_avatar.dart';
 import '../chat/chat_controller.dart';
 import '../chat_list/chat_list_controller.dart';
 import '../chat_list/chat_list_model.dart';
@@ -553,15 +554,14 @@ class _MemberPickerDialogState extends State<_MemberPickerDialog> {
             final contact = widget.availableContacts[index];
             final isSelected = _selected.contains(contact.id);
             return ListTile(
-              leading: CircleAvatar(
-                backgroundColor: AppColors.senderBubble,
-                child: Text(
-                  contact.userName.isNotEmpty
-                      ? contact.userName[0].toUpperCase()
-                      : StringUtils.generateFriendlyName(contact.id)[0]
-                          .toUpperCase(),
-                  style: const TextStyle(color: AppColors.textPrimary),
-                ),
+              leading: VantAvatar(
+                userId: contact.id,
+                name: contact.userName.isNotEmpty
+                    ? contact.userName
+                    : StringUtils.generateFriendlyName(contact.id),
+                avatarUrl: contact.avatarUrl,
+                size: 40,
+                borderRadius: 20,
               ),
               title: Text(StringUtils.formatDeviceIdWithName(
                   contact.id, contact.userName)),

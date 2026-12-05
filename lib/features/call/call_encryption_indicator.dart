@@ -42,9 +42,9 @@ class CallEncryptionIndicator extends StatelessWidget {
           const Color(0xFF4CD964),
         ),
       CallEncryptionState.encryptedUnverified => (
-          Icons.lock,
-          'PQC Encrypted, direct device-to-device link.\n'
-          'Because Vant works without servers, nobody—not even an AI—can intercept, save, or spy on what you say.',
+          Icons.shield,
+          'Post-quantum encrypted, direct device-to-device connection.\n'
+          'Nobody—not even an AI—can intercept, store, or spy on what you say.',
           const Color(0xFF4CD964),
         ),
       CallEncryptionState.legacyUnencrypted => (
@@ -85,7 +85,28 @@ class CallEncryptionIndicator extends StatelessWidget {
             child: Column(
               mainAxisSize: MainAxisSize.min,
               children: [
-                Icon(icon, size: 15, color: color),
+                icon != Icons.shield
+                    ? Icon(icon, size: 15, color: color)
+                    // : assets/icons/lock_key.png,
+                    :Row(
+                      mainAxisAlignment: MainAxisAlignment.center,
+                      children: [
+                        SizedBox(
+                          width: 20,
+                          height: 20,
+                          child: Image.asset("assets/icons/lock_key.png",),),
+                          Text("-",
+                          style: TextStyle(
+                            fontSize: 20,
+                            color: Colors.grey,
+                            fontWeight: FontWeight.bold,
+                          ),),
+                           SizedBox(
+                          width: 20,
+                          height: 20,
+                          child: Image.asset("assets/icons/lock_key.png",),),
+                      ],
+                    ),
                 const SizedBox(height: 4),
                 Text(
                   text,
@@ -93,7 +114,7 @@ class CallEncryptionIndicator extends StatelessWidget {
                   textAlign: TextAlign.center,
                   style: TextStyle(
                     color: color,
-                    fontSize: 17,
+                    fontSize: 16,
                     fontWeight: FontWeight.w600,
                   ),
                 ),

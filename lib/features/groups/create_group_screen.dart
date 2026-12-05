@@ -3,6 +3,7 @@ import 'package:get/get.dart';
 import '../../core/constants/app_colors.dart';
 import '../../core/constants/app_sizes.dart';
 import '../../core/utils/string_utils.dart';
+import '../../widgets/vant_avatar.dart';
 import '../chat_list/chat_list_controller.dart';
 
 class CreateGroupScreen extends StatefulWidget {
@@ -158,25 +159,14 @@ class _CreateGroupScreenState extends State<CreateGroupScreen> {
                       final chat = contacts[index];
                       final isSelected = _selectedDeviceIds.contains(chat.id);
                       return ListTile(
-                        leading: Container(
-                          width: 40,
-                          height: 40,
-                          decoration: const BoxDecoration(
-                            color: AppColors.senderBubble,
-                            shape: BoxShape.circle,
-                          ),
-                          child: Center(
-                            child: Text(
-                              chat.userName.isNotEmpty
-                                  ? chat.userName[0].toUpperCase()
-                                  : StringUtils.generateFriendlyName(chat.id)[0]
-                                      .toUpperCase(),
-                              style: const TextStyle(
-                                color: AppColors.textPrimary,
-                                fontWeight: FontWeight.bold,
-                              ),
-                            ),
-                          ),
+                        leading: VantAvatar(
+                          userId: chat.id,
+                          name: chat.userName.isNotEmpty
+                              ? chat.userName
+                              : StringUtils.generateFriendlyName(chat.id),
+                          avatarUrl: chat.avatarUrl,
+                          size: 40,
+                          borderRadius: 20,
                         ),
                         title: Text(
                           StringUtils.formatDeviceIdWithName(
