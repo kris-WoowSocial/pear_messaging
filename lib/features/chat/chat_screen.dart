@@ -30,6 +30,7 @@ import 'package:social_media_recorder/screen/social_media_recorder.dart';
 import '../../core/utils/string_utils.dart';
 import 'chat_settings_screen.dart';
 import '../groups/group_settings_screen.dart';
+import '../forward/forward_picker_screen.dart';
 
 class ChatScreen extends GetView<ChatController> {
   const ChatScreen({super.key});
@@ -51,6 +52,13 @@ class ChatScreen extends GetView<ChatController> {
       onPopInvoked: (didPop) async {
         if (didPop) return;
 
+        // Selection mode swallows the first back press — it exits the
+        // selection instead of leaving the chat (WhatsApp behavior).
+        if (controller.isSelectionMode) {
+          controller.clearMessageSelection();
+          return;
+        }
+
         // Check if we can navigate back in the navigation stack
         if (Navigator.of(context).canPop()) {
           Navigator.of(context).pop();
@@ -67,7 +75,10 @@ class ChatScreen extends GetView<ChatController> {
               Container(
                 height: 60,
                 color: AppColors.surface,
-                child: Row(children: [
+                child: Obx(
+                  () => controller.selectedMessageIds.isNotEmpty
+                      ? _buildSelectionBar()
+                      : Row(children: [
                   IconButton(
                     icon: const Icon(Icons.arrow_back, color: Colors.black),
                     onPressed: () => Get.back(),
@@ -224,6 +235,7 @@ class ChatScreen extends GetView<ChatController> {
                     ),
                   ),
                 ]),
+                ),
               ),
               Expanded(
                 child: Stack(
@@ -300,13 +312,47 @@ class ChatScreen extends GetView<ChatController> {
 
                               final messageIndex = item['messageIndex'] as int;
                               final message = controller.messages[messageIndex];
-                              return ChatMessageBubble(
-                                key: ValueKey(
-                                  'msg_${message.id}_${message.timestamp.millisecondsSinceEpoch}',
-                                ),
-                                message: message,
-                                isGroup: controller.isGroup,
-                              );
+                              return Obx(() {
+                                final isSelecting =
+                                    controller.selectedMessageIds.isNotEmpty;
+                                final isSelected =
+                                    controller.selectedMessageIds
+                                        .contains(message.id);
+                                return GestureDetector(
+                                  onTap: isSelecting
+                                      ? () => controller
+                                          .toggleMessageSelection(message.id)
+                                      : null,
+                                  child: Container(
+                                    color: isSelected
+                                        ? AppColors.primary
+                                            .withOpacity(0.15)
+                                        : Colors.transparent,
+                                    child: Row(
+                                      children: [
+                                        if (isSelecting)
+                                          Padding(
+                                            padding:
+                                                const EdgeInsets.symmetric(
+                                                    horizontal: 8),
+                                            child: _selectionCheck(
+                                                isSelected),
+                                          ),
+                                        Expanded(
+                                          child: ChatMessageBubble(
+                                            key: ValueKey(
+                                              'msg_${message.id}_${message.timestamp.millisecondsSinceEpoch}',
+                                            ),
+                                            message: message,
+                                            isGroup: controller.isGroup,
+                                            selectionMode: isSelecting,
+                                          ),
+                                        ),
+                                      ],
+                                    ),
+                                  ),
+                                );
+                              });
                             },
                           ),
                         );
@@ -1540,6 +1586,65 @@ class ChatScreen extends GetView<ChatController> {
   /// Build the WhatsApp-style message input with the attachment and mic
   /// buttons on the right. The attachment button hides while typing or
   /// recording.
+  /// Circular check indicator shown left of each bubble in selection mode.
+  Widget _selectionCheck(bool isSelected) {
+    return Container(
+      decoration: BoxDecoration(
+        shape: BoxShape.circle,
+        border: isSelected
+            ? Border.all(
+                color: AppColors.primary,
+                width: 2,
+              )
+            : null,
+        color: isSelected ? AppColors.primaryLight : Colors.transparent,
+      ),
+      padding: const EdgeInsets.all(2),
+      child: isSelected
+          ? const Icon(Icons.check, size: 16, color: Colors.black)
+          : const Icon(Icons.radio_button_unchecked, size: 18, color: Colors.black),
+    );
+  }
+
+  /// Top bar shown while multi-select is active: close, selected count,
+  /// and the Forward action (WhatsApp-style).
+  Widget _buildSelectionBar() {
+    return Row(
+      children: [
+        IconButton(
+          icon: const Icon(Icons.close, color: Colors.black),
+          onPressed: controller.clearMessageSelection,
+        ),
+        Obx(
+          () => Text(
+            '${controller.selectedMessageIds.length} selected',
+            style: const TextStyle(
+              color: Colors.black,
+              fontSize: AppSizes.fontM,
+              fontWeight: FontWeight.bold,
+            ),
+          ),
+        ),
+        const Spacer(),
+        InkWell(
+          onTap: () async {
+            final messages = controller.selectedMessages;
+            if (messages.isEmpty) return;
+            await Get.to(
+              () => ForwardPickerScreen(messages: messages),
+            );
+            controller.clearMessageSelection();
+          },
+          child: const SizedBox(
+            height: 50,
+            width: 44,
+            child: Icon(Icons.shortcut, color: Colors.black, size: 26),
+          ),
+        ),
+      ],
+    );
+  }
+
   Widget _buildMessageInput(BuildContext context) {
     return _MessageInput(
       controller: controller,

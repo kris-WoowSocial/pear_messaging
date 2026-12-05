@@ -22,6 +22,7 @@ import 'local_storage_service.dart';
 import 'message_crypto_service.dart';
 import 'group_crypto_service.dart';
 import '../crypto/media_crypto.dart';
+import '../utils/message_pipeline_log.dart';
 import 'unknown_sender_guard.dart';
 import 'user_profile_cache.dart';
 import '../../storage/models/message_entity.dart';
@@ -181,10 +182,25 @@ class SocketService extends GetxService {
       return;
     }
 
+    // ACK only messages that actually persisted locally. A transient
+    // decrypt failure (identity/ratchet not ready right after register)
+    // must leave the queue entry server-side so the next reconnect
+    // retries it — acking an unprocessed message turns it into a phantom.
     for (final message in pendingMessages) {
       final messageId = message['messageId']?.toString();
-      if (messageId != null && messageId.isNotEmpty) {
+      if (messageId == null || messageId.isEmpty) continue;
+      var persisted = false;
+      try {
+        if (Get.isRegistered<LocalStorageService>()) {
+          persisted =
+              Get.find<LocalStorageService>().messageExists(messageId);
+        }
+      } catch (_) {}
+      if (persisted) {
         sendMessageAck(messageId);
+      } else {
+        debugPrint(
+            '⏳ Pending message $messageId not persisted — leaving queued');
       }
     }
   }
@@ -296,6 +312,7 @@ class SocketService extends GetxService {
       isConnected.value = true;
       isRegistered.value = false;
       connectionStatus.value = 'connected';
+      pipelineLog('socket_connected');
       _isConnecting = false; // Reset connecting flag
       _reconnectAttempts =
           0; // Reset reconnection attempts on successful connection
@@ -456,6 +473,8 @@ class SocketService extends GetxService {
           }
         }
       } catch (_) {}
+      pipelineLog('envelope_received',
+          messageId: data['messageId']?.toString());
       debugPrint('📨 DEBUG: Socket received message: $data');
       debugPrint(
         '🔍 DEBUG: Message handler exists: ${onMessageReceived != null}',
@@ -485,6 +504,8 @@ class SocketService extends GetxService {
           .map((message) => Map<String, dynamic>.from(message))
           .toList();
       debugPrint('📬 Pending messages received: ${messages.length}');
+      pipelineLog('sync_requested',
+          extra: {'count': messages.length});
       _pendingMessagesAwaitingHandler.addAll(messages);
       unawaited(processPendingMessages());
     });
@@ -910,6 +931,8 @@ class SocketService extends GetxService {
               Get.find<LocalStorageService>().blockUnknownMessages,
           'silenceUnknownCallers':
               Get.find<LocalStorageService>().silenceUnknownCallers,
+          'hideNotificationPreview':
+              Get.find<LocalStorageService>().hideNotificationPreview,
         },
       // Self-heal: re-announce our own avatar so the server can re-stamp a
       // profile row that lost it (e.g. uploaded before persistence worked).
@@ -1081,6 +1104,7 @@ class SocketService extends GetxService {
     String? waveformData,
     int? expiresAt,
     bool? isViewOnce,
+    bool isForwarded = false,
   }) async {
     if (!isConnected.value) {
       debugPrint('❌ Cannot send message: not connected');
@@ -1136,6 +1160,7 @@ class SocketService extends GetxService {
           if (expiresAt != null) 'ex': expiresAt,
           if (isViewOnce == true) 'vo': 1,
           if (disablePreviews) 'np': 1,
+          if (isForwarded) 'fwd': 1,
         },
       );
       if (sealed != null) {
@@ -1153,8 +1178,11 @@ class SocketService extends GetxService {
           'encryptedPayload': sealed,
           'sealed': true,
           'timestamp': timestamp,
-          // Generic notification label — never plaintext.
-          'body': 'New message',
+          // Notification preview — real text for text messages, type
+          // label for media. The SERVER decides whether to forward it:
+          // receivers who enable "hide message content in notifications"
+          // get the generic label instead.
+          'body': _notificationPreviewFor(content),
           if (mediaRef != null) ...{
             'mediaKind': content.substring(0, content.indexOf(':'))
                 .toLowerCase(),
@@ -1186,25 +1214,10 @@ class SocketService extends GetxService {
     // ✅ Encrypt content using EncryptionService
     final encryptedContent = EncryptionService.encryptMessage(content);
 
-    // Notification body policy: text messages send a truncated preview of
-    // the content (intended product feature); media sends only its type
-    // label. The server sanitizes and applies its own length cap.
-    String notificationBody;
-    if (content.startsWith('MEDIA:') || content.startsWith('IMAGE:')) {
-      notificationBody = '📷 Photo';
-    } else if (content.startsWith('FILE:')) {
-      notificationBody = '📎 Document';
-    } else if (content.startsWith('AUDIO:')) {
-      notificationBody = '🎤 Voice message';
-    } else {
-      // Message previews are an intended product feature: text messages
-      // send the content as the notification body, truncated to 100
-      // characters (the server also enforces this). Media never sends
-      // content — only its type label.
-      notificationBody = content.runes.length > 100
-          ? String.fromCharCodes(content.runes.take(100))
-          : content;
-    }
+    // Notification preview: real text for text messages, type label for
+    // media. The server sanitizes, caps length, and honors the receiver's
+    // "hide message content in notifications" preference.
+    final notificationBody = _notificationPreviewFor(content);
 
     final messageData = {
       'messageId': messageId,
@@ -1229,6 +1242,10 @@ class SocketService extends GetxService {
       // View-once flag — receiver renders the "[1] Photo" tile and must
       // not pre-fetch the media token.
       if (isViewOnce == true) 'isViewOnce': true,
+      // Forwarded marker — the sealed path carries it inside the ciphertext
+      // ('fwd'); the legacy XOR channel has no inner envelope so it rides
+      // the wire map like replyTo/fileName do.
+      if (isForwarded) 'forwarded': true,
       // "Disable link previews" (Settings → Advanced) — asks the peer to
       // render a plain clickable URL instead of fetching OG metadata.
       if (Get.isRegistered<LocalStorageService>() &&
@@ -1298,6 +1315,7 @@ class SocketService extends GetxService {
     required String mediaToken,
     int? expiresAt,
     bool isViewOnce = false,
+    bool isForwarded = false,
   }) async {
     debugPrint('📷 SocketService.sendMediaMessage token=$mediaToken');
 
@@ -1313,6 +1331,7 @@ class SocketService extends GetxService {
       content: 'MEDIA:$mediaToken',
       expiresAt: expiresAt,
       isViewOnce: isViewOnce,
+      isForwarded: isForwarded,
     );
   }
 
@@ -1325,6 +1344,7 @@ class SocketService extends GetxService {
     required int fileSize,
     bool isCompressed = false,
     int? expiresAt,
+    bool isForwarded = false,
   }) async {
     debugPrint(
         '📎 SocketService.sendFileMessage token=$mediaToken file=$fileName');
@@ -1342,6 +1362,7 @@ class SocketService extends GetxService {
       fileSize: fileSize,
       isCompressed: isCompressed,
       expiresAt: expiresAt,
+      isForwarded: isForwarded,
     );
   }
 
@@ -1353,6 +1374,7 @@ class SocketService extends GetxService {
     required int duration,
     String? waveformData,
     int? expiresAt,
+    bool isForwarded = false,
   }) async {
     debugPrint(
         '🎤 SocketService.sendAudioMessage token=$mediaToken duration=$duration');
@@ -1371,6 +1393,7 @@ class SocketService extends GetxService {
       duration: duration,
       waveformData: waveformData,
       expiresAt: expiresAt,
+      isForwarded: isForwarded,
     );
   }
 
@@ -1393,6 +1416,7 @@ class SocketService extends GetxService {
     bool? isCompressed,
     int? duration,
     String? waveformData,
+    bool isForwarded = false,
   }) async {
     if (!isConnected.value) {
       debugPrint('❌ Cannot send group message: not connected');
@@ -1438,6 +1462,9 @@ class SocketService extends GetxService {
       if (isCompressed != null) 'compressed': isCompressed,
       if (duration != null) 'duration': duration,
       if (waveformData != null) 'waveformData': waveformData,
+      // Group ciphertext wraps only the content string — forwarding
+      // metadata rides the wire map like replyTo/fileName already do.
+      if (isForwarded) 'forwarded': true,
     };
 
     _socket?.emit('group_send_message', wirePayload);
@@ -1502,6 +1529,7 @@ class SocketService extends GetxService {
     required String mediaToken,
     required List<String> memberIds,
     Map<String, dynamic>? replyTo,
+    bool isForwarded = false,
   }) async {
     return sendGroupMessage(
       groupId: groupId,
@@ -1510,6 +1538,7 @@ class SocketService extends GetxService {
       messageType: 'image',
       memberIds: memberIds,
       replyTo: replyTo,
+      isForwarded: isForwarded,
     );
   }
 
@@ -1523,6 +1552,7 @@ class SocketService extends GetxService {
     required List<String> memberIds,
     Map<String, dynamic>? replyTo,
     bool isCompressed = false,
+    bool isForwarded = false,
   }) async {
     return sendGroupMessage(
       groupId: groupId,
@@ -1534,6 +1564,7 @@ class SocketService extends GetxService {
       fileName: fileName,
       fileSize: fileSize,
       isCompressed: isCompressed,
+      isForwarded: isForwarded,
     );
   }
 
@@ -1545,6 +1576,7 @@ class SocketService extends GetxService {
     required int duration,
     required List<String> memberIds,
     String? waveformData,
+    bool isForwarded = false,
   }) async {
     debugPrint(
         '🎤 SocketService.sendGroupAudioMessage token=$mediaToken duration=$duration');
@@ -1564,6 +1596,7 @@ class SocketService extends GetxService {
       fileSize: duration,
       duration: duration,
       waveformData: waveformData,
+      isForwarded: isForwarded,
     );
   }
 
@@ -1606,6 +1639,8 @@ class SocketService extends GetxService {
           Get.find<LocalStorageService>().blockUnknownMessages,
       'silenceUnknownCallers':
           Get.find<LocalStorageService>().silenceUnknownCallers,
+      'hideNotificationPreview':
+          Get.find<LocalStorageService>().hideNotificationPreview,
     });
   }
 
@@ -1808,6 +1843,21 @@ class SocketService extends GetxService {
   /// Decrypt message content
   static String decryptMessage(String content) {
     return EncryptionService.decryptMessage(content);
+  }
+
+  /// Build the push-notification preview for an outgoing message: real
+  /// text (capped at 100 chars — the server enforces its own cap too) for
+  /// text, a type label for media. Sent as `body`; the server forwards it
+  /// only when the receiver hasn't hidden notification content.
+  static String _notificationPreviewFor(String content) {
+    if (content.startsWith('MEDIA:') || content.startsWith('IMAGE:')) {
+      return '📷 Photo';
+    }
+    if (content.startsWith('FILE:')) return '📎 Document';
+    if (content.startsWith('AUDIO:')) return '🎤 Voice message';
+    return content.runes.length > 100
+        ? String.fromCharCodes(content.runes.take(100))
+        : content;
   }
 
   /// Unified incoming envelope decrypt: `v2:`/`v2s:` via

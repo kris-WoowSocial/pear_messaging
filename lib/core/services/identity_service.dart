@@ -54,6 +54,7 @@ class IdentityService extends GetxService {
   static const String domainCallFingerprintCallee = 'vant-call-fp-callee';
   static const String domainMsgSeal = 'vant-msg';
   static const String domainPqKey = 'vant-pqkey';
+  static const String domainLicenseRedeem = 'vant-lic-redeem';
   static const Set<String> signingDomainAllowList = {
     domainCapabilities,
     domainCallFingerprintCaller,
@@ -494,6 +495,15 @@ class IdentityService extends GetxService {
   /// Per-call signing: Ed25519("vant-call"|deviceId|material).
   Future<String?> signCallMaterial(String deviceId, List<int> material) {
     return _sign(_payload(domainCall, deviceId, material));
+  }
+
+  /// License redemption proof: Ed25519("vant-lic-redeem"|deviceId|fileHash).
+  /// Binds this device to one specific .vantlic file — a receipt can't be
+  /// replayed under a different device or a different file.
+  Future<String?> signLicenseRedeem(String deviceId, String fileHashHex) {
+    return _sign(
+      _payload(domainLicenseRedeem, deviceId, utf8.encode(fileHashHex)),
+    );
   }
 
   /// Verify an announcement signature against a claimed bundle + sender ID.

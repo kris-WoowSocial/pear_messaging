@@ -8,7 +8,7 @@ import 'package:pear_messaging/features/call/call_encryption_indicator.dart';
 /// always render the full text with no overflow.
 void main() {
   const longText =
-      'Encrypted, direct device-to-device link.\n'
+      'PQC Encrypted, direct device-to-device link.\n'
       'Because Vant works without servers, nobody—not even an AI—can intercept, save, or spy on what you say.';
 
   Future<void> pumpBanner(

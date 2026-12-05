@@ -11,6 +11,7 @@ import 'package:pear_messaging/core/services/notification_service.dart';
 import 'package:permission_handler/permission_handler.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
+import '../utils/message_pipeline_log.dart';
 import '../utils/string_utils.dart';
 import 'caller_name_resolver.dart';
 import 'user_profile_cache.dart';
@@ -511,6 +512,10 @@ Future<void> firebaseMessagingBackgroundHandler(RemoteMessage message) async {
     final timestampMs = int.tryParse(message.data['timestamp'] ?? '') ??
         DateTime.now().millisecondsSinceEpoch;
     final encryptedContent = message.data['originalMessage'] ?? '';
+    pipelineLog('push_received',
+        messageId: messageId,
+        reason: 'background',
+        extra: {'hasContent': encryptedContent.isNotEmpty});
 
     if (encryptedContent.isEmpty) {
       debugPrint(
@@ -598,11 +603,15 @@ Future<void> firebaseMessagingBackgroundHandler(RemoteMessage message) async {
           fileName: message.data['fileName']?.toString(),
           fileSize: int.tryParse(message.data['fileSize']?.toString() ?? ''),
           isViewOnce: message.data['isViewOnce']?.toString() == 'true',
+          isForwarded:
+              message.data['forwarded']?.toString() == 'true',
         ),
       );
       debugPrint(
         '💾 Background: saved message $messageId to local DB with status: delivered',
       );
+      pipelineLog('db_persisted',
+          messageId: messageId, reason: 'fcm_background');
 
       // Update chat entity's last message (but don't increment unreadCount in background)
       // unreadCount will be recalculated when app opens based on actual unread messages
@@ -1163,6 +1172,10 @@ class FCMService extends GetxService {
     final timestampMs = int.tryParse(message.data['timestamp'] ?? '') ??
         DateTime.now().millisecondsSinceEpoch;
     final encryptedContent = message.data['originalMessage'] ?? '';
+    pipelineLog('push_received',
+        messageId: messageId,
+        reason: isGroup ? 'group' : 'dm',
+        extra: {'hasContent': encryptedContent.isNotEmpty});
 
     if (messageId.isNotEmpty &&
         senderId.isNotEmpty &&
@@ -1304,11 +1317,15 @@ class FCMService extends GetxService {
               fileSize:
                   int.tryParse(message.data['fileSize']?.toString() ?? ''),
               isViewOnce: message.data['isViewOnce']?.toString() == 'true',
+              isForwarded:
+                  message.data['forwarded']?.toString() == 'true',
             ),
           );
           debugPrint(
             '💾 Foreground: saved message $messageId to local DB (type: $msgType)',
           );
+          pipelineLog('db_persisted',
+              messageId: messageId, reason: 'fcm_foreground');
 
           // Update chat entity's unreadCount
           try {
@@ -1401,17 +1418,22 @@ class FCMService extends GetxService {
 
         // Locked chats never leak the sender name or preview text in the
         // notification banner — the chat content stays behind the auth gate.
+        // "Hide message content in notifications" gets the same treatment —
+        // the server already genericizes the body, but this covers pushes
+        // sent before the pref synced.
         try {
           if (Get.isRegistered<LocalStorageService>()) {
-            final lockedChat = Get.find<LocalStorageService>()
+            final storage = Get.find<LocalStorageService>();
+            final lockedChat = storage
                 .getChat(isGroup ? chatId : senderId);
-            if (lockedChat?.isLocked == true) {
-              title = 'New message';
-              body = 'New message';
+            if (lockedChat?.isLocked == true ||
+                storage.hideNotificationPreview) {
+              title = 'Vant Chat';
+              body = 'You have a new encrypted message';
             }
           }
         } catch (e) {
-          debugPrint('⚠️ Locked-chat notification check failed: $e');
+          debugPrint('⚠️ Notification privacy check failed: $e');
         }
 
         // If title is a raw device ID (no username found), format it as friendly name

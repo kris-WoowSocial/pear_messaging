@@ -147,11 +147,10 @@ class ChatListScreen extends GetView<ChatListController> {
                   color: AppColors.divider,
                 ),
                 // Title row: brand left, encryption label centered, settings right
-                Stack(
-                  alignment: Alignment.center,
+                Row(
                   children: [
-                    Positioned(
-                      left: 16,
+                    Padding(
+                      padding: const EdgeInsets.only(left: 10),
                       child: const Text(
                         'Vant Chat',
                         style: TextStyle(
@@ -161,34 +160,34 @@ class ChatListScreen extends GetView<ChatListController> {
                         ),
                       ),
                     ),
-                    Row(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        Icon(
-                          Icons.lock,
-                          color: Colors.black,
-                          size: 14,
-                        ),
-                        SizedBox(width: 4),
-                        Text(
-                          'End-to-end encrypted',
-                          style: TextStyle(
-                            color: AppColors.textPrimary,
-                            fontSize: 14,
-                            fontWeight: FontWeight.w400,
+                    Expanded(
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        mainAxisAlignment: MainAxisAlignment.center,
+                        children: [
+                          Icon(
+                            Icons.lock,
+                            color: Colors.black,
+                            size: 14,
                           ),
-                        ),
-                      ],
-                    ),
-                    Align(
-                      alignment: Alignment.centerRight,
-                      child: IconButton(
-                        icon: const Icon(
-                          Icons.settings,
-                          color: AppColors.textPrimary,
-                        ),
-                        onPressed: () => Get.toNamed(AppRoutes.profile),
+                          SizedBox(width: 4),
+                          Text(
+                            'Post Quantum Encryption',
+                            style: TextStyle(
+                              color: AppColors.textPrimary,
+                              fontSize: 14,
+                              fontWeight: FontWeight.w400,
+                            ),
+                          ),
+                        ],
                       ),
+                    ),
+                    IconButton(
+                      icon: const Icon(
+                        Icons.settings,
+                        color: AppColors.textPrimary,
+                      ),
+                      onPressed: () => Get.toNamed(AppRoutes.profile),
                     ),
                   ],
                 ),

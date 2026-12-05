@@ -19,9 +19,11 @@ import '../../core/services/group_crypto_service.dart';
 import '../../core/services/image_cache_service.dart';
 import '../../core/services/media_upload_service.dart';
 import '../../core/services/message_crypto_service.dart';
+import '../../core/services/message_outbox_service.dart';
 import '../../core/services/encryption_service.dart';
 import '../../core/services/url_preview_service.dart';
 import '../../core/services/badge_service.dart';
+import '../../core/utils/message_pipeline_log.dart';
 import '../../core/utils/presence_utils.dart';
 import '../../storage/models/message_entity.dart';
 import '../../storage/models/chat_entity.dart';
@@ -49,6 +51,12 @@ class ChatController extends GetxController with WidgetsBindingObserver {
   final Map<String, Timer> _messageTimeouts = {};
   static const int _messageTimeoutSeconds = 45;
 
+  /// WhatsApp-style auto-retry: a 'sending' message that times out is
+  /// resent automatically up to this many times (clock stays visible
+  /// during retries) before it is marked failed with a manual resend.
+  static const int _maxAutoRetries = 3;
+  final Map<String, int> _messageRetryAttempts = {};
+
   /// Upload progress per messageId (0.0 → 1.0). Consumed by the bubble widget.
   final Map<String, RxDouble> uploadProgressMap = {};
 
@@ -69,6 +77,40 @@ class ChatController extends GetxController with WidgetsBindingObserver {
       .where((id) => id.isNotEmpty)
       .toList();
   final RxInt groupMemberCount = 0.obs;
+
+  /// Multi-select state for the WhatsApp-style forward batch — long-press
+  /// selects the first message, single taps toggle while a selection is
+  /// active, clearing empties the set and exits selection mode.
+  final RxSet<String> selectedMessageIds = <String>{}.obs;
+
+  bool get isSelectionMode => selectedMessageIds.isNotEmpty;
+
+  void toggleMessageSelection(String messageId) {
+    if (!selectedMessageIds.remove(messageId)) {
+      selectedMessageIds.add(messageId);
+    }
+  }
+
+  void clearMessageSelection() {
+    selectedMessageIds.clear();
+  }
+
+  /// Enter selection mode with [messageId] pre-selected — the per-message
+  /// forward (↗) icon uses this so multi-share starts from that tap.
+  void startForwardSelection(String messageId) {
+    selectedMessageIds
+      ..clear()
+      ..add(messageId);
+  }
+
+  /// Selected messages in chronological (send) order for forwarding.
+  List<ChatMessageModel> get selectedMessages {
+    final selected = messages
+        .where((m) => selectedMessageIds.contains(m.id))
+        .toList();
+    selected.sort((a, b) => a.timestamp.compareTo(b.timestamp));
+    return selected;
+  }
 
   final TextEditingController messageController = TextEditingController();
   final ScrollController scrollController = ScrollController();
@@ -681,6 +723,13 @@ class ChatController extends GetxController with WidgetsBindingObserver {
         });
       }
     });
+
+    // Socket may already be connected (app started online, chat opened
+    // later) — the ever() above only fires on transitions, so flush any
+    // 'sending' messages persisted from a previous session now.
+    if (_socketService.isConnected.value) {
+      _flushOutbox();
+    }
   }
 
   void _setupPresenceListeners() {
@@ -787,12 +836,25 @@ class ChatController extends GetxController with WidgetsBindingObserver {
         payload: data['encryptedPayload']?.toString() ?? '',
       );
       if (envelope == null) {
+        // Transient decrypt failures (identity/ratchet not ready) must not
+        // poison the in-flight dedup set — a later redelivery of the same
+        // messageId would otherwise be skipped for the whole session.
+        if (incomingMessageId != null) {
+          _processingMessageIds.remove(incomingMessageId);
+        }
+        pipelineLog('decrypt_result',
+            messageId: incomingMessageId?.toString(), reason: 'fail');
         debugPrint(
             '⚠️ Dropping undecryptable message ${data['messageId']}');
         return;
       }
       final senderId = envelope.senderId;
-      if (senderId.isEmpty) return;
+      if (senderId.isEmpty) {
+        if (incomingMessageId != null) {
+          _processingMessageIds.remove(incomingMessageId);
+        }
+        return;
+      }
 
       // Group sender-key distribution rides the pairwise channel as a
       // VGK1: control payload — store the key, never render a bubble.
@@ -917,12 +979,19 @@ class ChatController extends GetxController with WidgetsBindingObserver {
           expiresAt: envelope.expiresAt ?? (data['expiresAt'] as num?)?.toInt(),
           // View-once: render "[1] Photo" tile; media is fetched only on tap.
           isViewOnce: envelope.isViewOnce || data['isViewOnce'] == true,
+          // Forwarded marker — sealed payloads carry 'fwd' inside the
+          // ciphertext; the legacy XOR path puts 'forwarded' on the wire.
+          isForwarded: envelope.isForwarded || data['forwarded'] == true,
         );
 
         await _storageService.saveMessage(message);
 
+        pipelineLog('decrypt_result',
+            messageId: incomingMessageId?.toString(), reason: 'ok');
         // Add message to chat
         _appendMessage(message);
+        pipelineLog('ui_state_emitted',
+            messageId: messageId.toString(), reason: 'chat_open');
 
         // Send read ack only if screen is active
         if (_isScreenActive) {
@@ -1074,13 +1143,19 @@ class ChatController extends GetxController with WidgetsBindingObserver {
       final cipherText = data['encryptedPayload']?.toString() ?? '';
       // v2g:/v3g: group sender-key frames → AES-256-GCM; anything else is
       // a legacy XOR payload handled inside decryptForGroup.
-      final decryptedContent =
-          await Get.find<GroupCryptoService>().decryptForGroup(
-                groupId: groupId,
-                senderDeviceId: senderId ?? '',
-                payload: cipherText,
-              ) ??
-              '🔒 Encrypted message';
+      final decrypted = await Get.find<GroupCryptoService>().decryptForGroup(
+            groupId: groupId,
+            senderDeviceId: senderId ?? '',
+            payload: cipherText,
+          );
+      if (decrypted == null) {
+        // Never persist '🔒 Encrypted message' — it would shadow the real
+        // content via messageExists dedup on every later redelivery.
+        _processingMessageIds.remove(messageId);
+        debugPrint('⚠️ Group message $messageId undecryptable — dropped');
+        return;
+      }
+      final decryptedContent = decrypted;
       final timestamp = DateTime.fromMillisecondsSinceEpoch(
           data['timestamp'] ?? DateTime.now().millisecondsSinceEpoch);
 
@@ -1127,10 +1202,13 @@ class ChatController extends GetxController with WidgetsBindingObserver {
         isCompressed: data['compressed'] as bool?,
         audioDuration: data['duration'] as int?,
         waveformData: data['waveformData'] as String?,
+        isForwarded: data['forwarded'] == true,
       );
 
       await _storageService.saveMessage(message);
       _appendMessage(message);
+      pipelineLog('ui_state_emitted',
+          messageId: messageId, reason: 'group');
 
       if (_isScreenActive) {
         _socketService.sendGroupReadAck(messageId: messageId, groupId: groupId);
@@ -2313,7 +2391,8 @@ class ChatController extends GetxController with WidgetsBindingObserver {
   }
 
   /// Flush all messages currently in 'sending' state through the socket.
-  /// Called automatically every time the socket (re)connects.
+  /// Called automatically every time the socket (re)connects and once on
+  /// chat open if the socket is already connected.
   Future<void> _flushOutbox() async {
     if (!_socketService.isConnected.value) return;
 
@@ -2327,45 +2406,7 @@ class ChatController extends GetxController with WidgetsBindingObserver {
 
     for (final msg in pendingMessages) {
       if (_isDisposed) break;
-      bool success;
-      if (msg.type == MessageType.image) {
-        // Image was already uploaded; just resend the tiny socket event
-        final token = msg.content.startsWith('MEDIA:')
-            ? msg.content.substring(6)
-            : msg.content;
-        if (isGroup) {
-          success = await _socketService.sendGroupMediaMessage(
-            groupId: chatId,
-            messageId: msg.id,
-            mediaToken: token,
-            memberIds: _groupMemberIds,
-          );
-        } else {
-          success = await _socketService.sendMediaMessage(
-            messageId: msg.id,
-            recipientDeviceId: recipientDeviceId,
-            mediaToken: token,
-            expiresAt: msg.expiresAt,
-          );
-        }
-      } else {
-        if (isGroup) {
-          success = await _socketService.sendGroupMessage(
-            groupId: chatId,
-            messageId: msg.id,
-            payload: msg.content,
-            messageType: 'text',
-            memberIds: _groupMemberIds,
-          );
-        } else {
-          success = await _socketService.sendMessage(
-            messageId: msg.id,
-            recipientDeviceId: recipientDeviceId,
-            content: msg.content,
-            expiresAt: msg.expiresAt,
-          );
-        }
-      }
+      final success = await _resendChatMessage(msg);
 
       if (success) {
         final index = messages.indexWhere((m) => m.id == msg.id);
@@ -2377,6 +2418,98 @@ class ChatController extends GetxController with WidgetsBindingObserver {
         }
       }
     }
+  }
+
+  /// Re-emit a single 'sending' message through the correct socket path
+  /// for its type. Delegates to [MessageOutboxService] — the same logic
+  /// ChatListController uses for the global background flush.
+  Future<bool> _resendChatMessage(ChatMessageModel msg) async {
+    MessageEntity? entity;
+    for (final e in _allMessageEntities) {
+      if (e.id == msg.id) {
+        entity = e;
+        break;
+      }
+    }
+    if (entity == null) {
+      // Not in the in-memory window (e.g. older page) — fall back to storage.
+      final stored = await _storageService.getChatMessages(chatId);
+      for (final e in stored) {
+        if (e.id == msg.id) {
+          entity = e;
+          break;
+        }
+      }
+    }
+    if (entity == null) return false;
+    if (!Get.isRegistered<MessageOutboxService>()) return false;
+    return Get.find<MessageOutboxService>().resendMessage(
+      message: entity,
+      chatId: chatId,
+      recipientDeviceId: recipientDeviceId,
+      isGroup: isGroup,
+      memberIds: _groupMemberIds,
+    );
+  }
+
+  /// Timeout fired for a 'sending' message. WhatsApp parity: while the
+  /// socket is down the clock stays and the reconnect outbox handles
+  /// delivery; while connected we auto-resend up to [_maxAutoRetries]
+  /// times before surfacing the failed state with a manual resend.
+  void _handleMessageTimeout(String messageId) {
+    if (_isDisposed) return;
+    _messageTimeouts.remove(messageId);
+
+    final index = messages.indexWhere(
+      (msg) => msg.id == messageId && msg.status == MessageStatus.sending,
+    );
+    if (index == -1) return;
+
+    final msg = messages[index];
+
+    // Upload still pending — nothing to retry at the socket layer.
+    if (msg.content.endsWith(':pending')) {
+      debugPrint('⏰ Message timeout → failed (upload pending): $messageId');
+      _updateMessageStatusIfNotRead(messageId, MessageStatus.failed);
+      return;
+    }
+
+    if (!_socketService.isConnected.value) {
+      // Offline: keep the clock, keep waiting — _flushOutbox delivers on
+      // reconnect. Reschedule so a stuck state can't linger forever if
+      // the connection state is stale.
+      debugPrint('⏰ Message timeout while offline — keeping clock: $messageId');
+      _scheduleMessageTimeout(messageId);
+      return;
+    }
+
+    final attempts = (_messageRetryAttempts[messageId] ?? 0) + 1;
+    _messageRetryAttempts[messageId] = attempts;
+
+    if (attempts > _maxAutoRetries) {
+      debugPrint(
+          '⏰ Message timeout → failed after $attempts attempts: $messageId');
+      _messageRetryAttempts.remove(messageId);
+      _updateMessageStatusIfNotRead(messageId, MessageStatus.failed);
+      return;
+    }
+
+    debugPrint(
+        '🔁 Auto-retry $attempts/$_maxAutoRetries for message: $messageId');
+    _resendChatMessage(msg).then((success) {
+      if (_isDisposed) return;
+      if (success) {
+        // Emit succeeded — wait for the server 'sent'/'stored' status.
+        // Keep the existing timeout window for the ack.
+        _scheduleMessageTimeout(messageId);
+      } else {
+        // Could not emit — treat as another failed attempt immediately.
+        _handleMessageTimeout(messageId);
+      }
+    }).catchError((Object e) {
+      debugPrint('❌ Auto-retry error for $messageId: $e');
+      if (!_isDisposed) _handleMessageTimeout(messageId);
+    });
   }
 
   /// Reset a failed message back to 'sending' and attempt delivery.
@@ -2397,6 +2530,9 @@ class ChatController extends GetxController with WidgetsBindingObserver {
 
     // Await so messages[index].status is 'sending' before _flushOutbox reads it
     await _updateMessageStatusIfNotRead(messageId, MessageStatus.sending);
+
+    // Manual resend gets a fresh auto-retry budget
+    _messageRetryAttempts.remove(messageId);
 
     // Cancel any lingering timeout so we get a fresh window
     _messageTimeouts[messageId]?.cancel();
@@ -2449,6 +2585,14 @@ class ChatController extends GetxController with WidgetsBindingObserver {
 
       // Update in UI
       messages[index] = messages[index].copyWith(status: newStatus);
+
+      // Terminal progress clears the auto-retry budget — a fresh 'sending'
+      // cycle (e.g. manual resend) starts from zero again.
+      if (newStatus == MessageStatus.sent ||
+          newStatus == MessageStatus.delivered ||
+          newStatus == MessageStatus.read) {
+        _messageRetryAttempts.remove(messageId);
+      }
     } catch (e) {
       debugPrint('❌ Error updating message status: $e');
     }
@@ -2504,17 +2648,7 @@ class ChatController extends GetxController with WidgetsBindingObserver {
     _messageTimeouts[messageId]?.cancel();
     _messageTimeouts[messageId] = Timer(
       const Duration(seconds: _messageTimeoutSeconds),
-      () {
-        if (_isDisposed) return;
-        _messageTimeouts.remove(messageId);
-        final index = messages.indexWhere(
-          (msg) => msg.id == messageId && msg.status == MessageStatus.sending,
-        );
-        if (index != -1) {
-          debugPrint('⏰ Message timeout → failed: $messageId');
-          _updateMessageStatusIfNotRead(messageId, MessageStatus.failed);
-        }
-      },
+      () => _handleMessageTimeout(messageId),
     );
   }
 
@@ -2605,6 +2739,7 @@ class ChatController extends GetxController with WidgetsBindingObserver {
       timer.cancel();
     }
     _messageTimeouts.clear();
+    _messageRetryAttempts.clear();
 
     // Clear active chat so notifications resume for this sender
     if (FCMService.activeChatId == recipientDeviceId) {
@@ -3111,6 +3246,13 @@ class ChatController extends GetxController with WidgetsBindingObserver {
     if (!messages.any((m) => m.id == entity.id)) {
       messages.add(ChatMessageModel.fromEntity(entity));
     }
+  }
+
+  /// Public entry used by ForwardService to mirror a forwarded copy into
+  /// this screen when the forwarded-to chat happens to be the open one.
+  void appendIncomingEntity(MessageEntity entity) {
+    _appendMessage(entity);
+    scrollToBottom();
   }
 
   /// Replace a message's reactions in memory, the Rx list and the Hive box.

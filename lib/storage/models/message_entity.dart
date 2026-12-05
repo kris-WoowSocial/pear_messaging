@@ -82,6 +82,11 @@ class MessageEntity {
   final bool isEdited;
   final DateTime? editedAt;
 
+  /// Forwarded-message marker — renders the muted "Forwarded" label above
+  /// the bubble. Travels inside the sealed 1:1 payload (`fwd`) and on the
+  /// group wire map (`forwarded`).
+  final bool isForwarded;
+
   MessageEntity({
     required this.id,
     required this.chatId,
@@ -112,6 +117,7 @@ class MessageEntity {
     this.deletedAt,
     this.isEdited = false,
     this.editedAt,
+    this.isForwarded = false,
   });
 
   bool get isExpired =>
@@ -148,6 +154,7 @@ class MessageEntity {
       'deletedAt': deletedAt?.toIso8601String(),
       'isEdited': isEdited,
       'editedAt': editedAt?.toIso8601String(),
+      'isForwarded': isForwarded,
     };
   }
 
@@ -199,6 +206,7 @@ class MessageEntity {
       editedAt: json['editedAt'] != null
           ? DateTime.tryParse(json['editedAt'] as String)
           : null,
+      isForwarded: json['isForwarded'] as bool? ?? false,
     );
   }
 
@@ -232,6 +240,7 @@ class MessageEntity {
     DateTime? deletedAt,
     bool? isEdited,
     DateTime? editedAt,
+    bool? isForwarded,
   }) {
     return MessageEntity(
       id: id ?? this.id,
@@ -264,6 +273,7 @@ class MessageEntity {
       deletedAt: deletedAt ?? this.deletedAt,
       isEdited: isEdited ?? this.isEdited,
       editedAt: editedAt ?? this.editedAt,
+      isForwarded: isForwarded ?? this.isForwarded,
     );
   }
 

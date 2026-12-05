@@ -212,6 +212,31 @@ class ApiService extends GetxService {
     return _decode(res, 'getCryptoCheckoutStatus');
   }
 
+  // ── License (.vantlic) redemption ───────────────────────────────────────────
+
+  /// Redeem a sealed .vantlic file. `sig` is the device's Ed25519
+  /// proof-of-possession over ("vant-lic-redeem"|deviceId|sha256hex(file)).
+  /// 409 → LICENSE_ALREADY_REDEEMED (caller maps to a friendly message).
+  Future<Map<String, dynamic>> redeemLicense(
+    String deviceId,
+    String licenseBase64,
+    String signatureBase64,
+  ) async {
+    final res = await _post('/api/license/redeem', {
+      'deviceId': deviceId,
+      'license': licenseBase64,
+      'sig': signatureBase64,
+    });
+    return _decode(res, 'redeemLicense');
+  }
+
+  /// The Ed25519 public key the server uses to sign .vantlic payloads and
+  /// entitlement certificates.
+  Future<Map<String, dynamic>> getLicenseSigningKey() async {
+    final res = await _get('/api/license/pubkey');
+    return _decode(res, 'getLicenseSigningKey');
+  }
+
   // ── Username ─────────────────────────────────────────────────────────────────
 
   Future<Map<String, dynamic>> setUsername(

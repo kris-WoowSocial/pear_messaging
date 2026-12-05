@@ -32,10 +32,16 @@ class ChatMessageBubble extends StatefulWidget {
   final ChatMessageModel message;
   final bool isGroup;
 
+  /// True while the chat screen's multi-select mode is active — suppresses
+  /// inner taps (media open, swipe-reply) so taps toggle selection, and
+  /// keeps long-press on the options sheet for single-message actions.
+  final bool selectionMode;
+
   const ChatMessageBubble({
     super.key,
     required this.message,
     this.isGroup = false,
+    this.selectionMode = false,
   });
 
   @override
@@ -284,8 +290,9 @@ class _ChatMessageBubbleState extends State<ChatMessageBubble> {
 
     return GestureDetector(
       onPanEnd: (details) {
-        // Check if it's a horizontal swipe
-        if (details.velocity.pixelsPerSecond.dx.abs() > 300) {
+        // Check if it's a horizontal swipe (disabled while selecting)
+        if (!widget.selectionMode &&
+            details.velocity.pixelsPerSecond.dx.abs() > 300) {
           // Swipe right for received messages, swipe left for sent messages
           if (!widget.message.isDeletedForEveryone &&
               ((widget.message.isMe &&
@@ -314,8 +321,8 @@ class _ChatMessageBubbleState extends State<ChatMessageBubble> {
           children: [
             Container(
               margin: EdgeInsets.only(
-                left: widget.message.isMe ? 50 : AppSizes.paddingM,
-                right: widget.message.isMe ? AppSizes.paddingM : 50,
+                left: widget.message.isMe ? AppSizes.paddingM : AppSizes.paddingM,
+                right: widget.message.isMe ? AppSizes.paddingM : AppSizes.paddingM,
               ),
               child: Column(
                 crossAxisAlignment: widget.message.isMe
@@ -342,7 +349,7 @@ class _ChatMessageBubbleState extends State<ChatMessageBubble> {
                     ),
                   Row(
                     mainAxisSize: MainAxisSize.min,
-                    crossAxisAlignment: CrossAxisAlignment.end,
+                    crossAxisAlignment: CrossAxisAlignment.center,
                     children: [
                       if (widget.message.isMe &&
                           widget.message.status == MessageStatus.failed)
@@ -356,7 +363,7 @@ class _ChatMessageBubbleState extends State<ChatMessageBubble> {
                             }
                           },
                           child: const Padding(
-                            padding: EdgeInsets.only(right: 6, bottom: 10),
+                            padding: EdgeInsets.only(right: 6),
                             child: Icon(
                               Icons.refresh_rounded,
                               size: 18,
@@ -364,12 +371,22 @@ class _ChatMessageBubbleState extends State<ChatMessageBubble> {
                             ),
                           ),
                         ),
+                      // Forward/share arrow just OUTSIDE the message card —
+                      // on the LEFT for sent messages, RIGHT (trailing) for
+                      // received ones. First tap enters selection mode;
+                      // further taps on other arrows add them — then the top
+                      // bar's Forward button sends the batch. Lives inside
+                      // this flex row so long bubbles can't overflow.
+                      if (widget.message.isMe && _canForward)
+                        _buildForwardIcon(),
                       // Use Flexible to prevent overflow
                       Flexible(
                         child: shouldWrapToContent
                             ? _buildContentWrappedBubble(hasLinks)
                             : _buildFullWidthBubble(hasLinks),
                       ),
+                      if (!widget.message.isMe && _canForward)
+                        _buildForwardIcon(),
                     ],
                   ),
                   // Emoji reaction pill overlapping the bubble's bottom edge
@@ -393,6 +410,60 @@ class _ChatMessageBubbleState extends State<ChatMessageBubble> {
     );
   }
 
+  /// Whether this message type can be forwarded at all.
+  bool get _canForward =>
+      !widget.message.isCall &&
+      !widget.message.isViewOnce &&
+      !widget.message.isDeletedForEveryone;
+
+  /// The outside-card forward/share arrow (custom PNG, Material fallback).
+  Widget _buildForwardIcon() {
+    return Obx(() {
+      var selected = false;
+      if (Get.isRegistered<ChatController>()) {
+        final cc = Get.find<ChatController>();
+        selected = cc.selectedMessageIds.contains(widget.message.id);
+      }
+      return GestureDetector(
+        onTap: _onForwardIconTap,
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 8),
+          child: Image.asset(
+            'assets/icons/forward_icon.png',
+            width: 30,
+            height: 30,
+            color: selected ? AppColors.primary : null,
+            colorBlendMode: selected ? BlendMode.srcIn : null,
+            errorBuilder: (_, __, ___) => Icon(
+              Icons.shortcut,
+              size: 24,
+              color: selected
+                  ? AppColors.primary
+                  : widget.message.isMe
+                      ? Colors.black.withValues(alpha: 0.4)
+                      : Colors.black.withValues(alpha: 0.5),
+            ),
+          ),
+        ),
+      );
+    });
+  }
+
+  /// Forward-icon tap: not selecting → enter selection mode with this
+  /// message; already selecting → toggle this message in/out of the batch.
+  void _onForwardIconTap() {
+    try {
+      final cc = Get.find<ChatController>();
+      if (cc.isSelectionMode) {
+        cc.toggleMessageSelection(widget.message.id);
+      } else {
+        cc.startForwardSelection(widget.message.id);
+      }
+    } catch (e) {
+      debugPrint('⚠️ Could not start forward selection: $e');
+    }
+  }
+
   /// Determine if message should wrap to content or use full width
   bool _shouldWrapToContent() {
     // Always wrap to content for non-text messages
@@ -409,14 +480,25 @@ class _ChatMessageBubbleState extends State<ChatMessageBubble> {
     return contentLength <= AppSizes.contentWrapThreshold;
   }
 
+  /// Long-press opens ONLY the single-message options sheet (copy, reply,
+  /// edit, delete, reactions). Multi-share is driven by the ↗ forward
+  /// icon instead — it enters/toggles selection mode.
+  void _onLongPress(bool hasLinks) {
+    if (widget.message.isCall) {
+      _showCallBackSheet();
+      return;
+    }
+    _showMessageOptions(Get.context!, hasLinks);
+  }
+
   /// Build bubble that wraps to content size
   Widget _buildContentWrappedBubble(bool hasLinks) {
     return GestureDetector(
-      onLongPress: () => widget.message.isCall
-          ? _showCallBackSheet()
-          : _showMessageOptions(Get.context!, hasLinks),
-      child: Container(
-        constraints: BoxConstraints(
+      onLongPress: () => _onLongPress(hasLinks),
+      child: AbsorbPointer(
+        absorbing: widget.selectionMode,
+        child: Container(
+          constraints: BoxConstraints(
           minWidth: AppSizes.minMessageWidth,
           maxWidth: AppSizes.maxMessageWidth,
         ),
@@ -443,6 +525,7 @@ class _ChatMessageBubbleState extends State<ChatMessageBubble> {
           crossAxisAlignment: CrossAxisAlignment.start,
           mainAxisSize: MainAxisSize.min,
           children: [
+            if (widget.message.isForwarded) _buildForwardedLabel(),
             _buildMessageContent(),
             if (hasLinks) _buildLinkPreview(),
             const SizedBox(height: 4),
@@ -505,6 +588,7 @@ class _ChatMessageBubbleState extends State<ChatMessageBubble> {
               ),
           ],
         ),
+        ),
       ),
     );
   }
@@ -513,16 +597,16 @@ class _ChatMessageBubbleState extends State<ChatMessageBubble> {
   Widget _buildFullWidthBubble(bool hasLinks) {
     return Flexible(
       child: GestureDetector(
-        onLongPress: () => widget.message.isCall
-            ? _showCallBackSheet()
-            : _showMessageOptions(Get.context!, hasLinks),
-        child: Container(
-          constraints: BoxConstraints(maxWidth: AppSizes.maxMessageWidth),
-          padding: const EdgeInsets.symmetric(
-            horizontal: AppSizes.paddingM,
-            vertical: AppSizes.paddingS,
-          ),
-          decoration: BoxDecoration(
+        onLongPress: () => _onLongPress(hasLinks),
+        child: AbsorbPointer(
+          absorbing: widget.selectionMode,
+          child: Container(
+            constraints: BoxConstraints(maxWidth: AppSizes.maxMessageWidth),
+            padding: const EdgeInsets.symmetric(
+              horizontal: AppSizes.paddingM,
+              vertical: AppSizes.paddingS,
+            ),
+            decoration: BoxDecoration(
             color: widget.message.isMe
                 ? AppColors.senderBubble
                 : AppColors.receiverBubble,
@@ -540,6 +624,7 @@ class _ChatMessageBubbleState extends State<ChatMessageBubble> {
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
+              if (widget.message.isForwarded) _buildForwardedLabel(),
               _buildMessageContent(),
               if (hasLinks) _buildLinkPreview(),
               const SizedBox(height: 4),
@@ -602,6 +687,7 @@ class _ChatMessageBubbleState extends State<ChatMessageBubble> {
                 ),
             ],
           ),
+          ),
         ),
       ),
     );
@@ -630,6 +716,37 @@ class _ChatMessageBubbleState extends State<ChatMessageBubble> {
           ),
         ),
       ],
+    );
+  }
+
+  /// Muted "Forwarded" label above the bubble content (WhatsApp style).
+  Widget _buildForwardedLabel() {
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 3),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Icon(
+            Icons.shortcut,
+            size: 13,
+            color: widget.message.isMe
+                ? Colors.black.withValues(alpha: 0.45)
+                : Colors.black.withValues(alpha: 0.5),
+          ),
+          const SizedBox(width: 4),
+          Text(
+            'Forwarded',
+            style: TextStyle(
+              color: widget.message.isMe
+                  ? Colors.black.withValues(alpha: 0.45)
+                  : Colors.black.withValues(alpha: 0.5),
+              fontSize: AppSizes.fontXS,
+              fontStyle: FontStyle.italic,
+              fontWeight: FontWeight.w600,
+            ),
+          ),
+        ],
+      ),
     );
   }
 
@@ -2699,7 +2816,20 @@ class _ChatMessageBubbleState extends State<ChatMessageBubble> {
           color: Colors.blue, // Blue color for read messages (WhatsApp style)
         );
       case MessageStatus.failed:
-        return Icon(Icons.error_outline, size: 14, color: Colors.red);
+        // WhatsApp-style red "!" badge — pairs with the resend button.
+        return Container(
+          width: 14,
+          height: 14,
+          decoration: const BoxDecoration(
+            color: Colors.red,
+            shape: BoxShape.circle,
+          ),
+          child: const Icon(
+            Icons.priority_high,
+            size: 10,
+            color: Colors.white,
+          ),
+        );
     }
   }
 

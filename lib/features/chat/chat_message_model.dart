@@ -29,6 +29,7 @@ class ChatMessageModel {
   final DateTime? deletedAt;
   final bool isEdited;
   final DateTime? editedAt;
+  final bool isForwarded;
 
   ChatMessageModel({
     required this.id,
@@ -58,6 +59,7 @@ class ChatMessageModel {
     this.deletedAt,
     this.isEdited = false,
     this.editedAt,
+    this.isForwarded = false,
   });
 
   /// Check if message is an image
@@ -115,6 +117,7 @@ class ChatMessageModel {
     DateTime? deletedAt,
     bool? isEdited,
     DateTime? editedAt,
+    bool? isForwarded,
   }) {
     return ChatMessageModel(
       id: id ?? this.id,
@@ -145,6 +148,7 @@ class ChatMessageModel {
       deletedAt: deletedAt ?? this.deletedAt,
       isEdited: isEdited ?? this.isEdited,
       editedAt: editedAt ?? this.editedAt,
+      isForwarded: isForwarded ?? this.isForwarded,
     );
   }
 
@@ -177,6 +181,7 @@ class ChatMessageModel {
       deletedAt: entity.deletedAt,
       isEdited: entity.isEdited,
       editedAt: entity.editedAt,
+      isForwarded: entity.isForwarded,
     );
   }
 }
